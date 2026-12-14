@@ -414,3 +414,26 @@ buffers, not frames on screen. Collection adds callback and sorting work.
 After building the bridge as above, run
 `bash tools/macos/tests/bridge-latency.sh --windows` to check one, two
 and three submissions in flight, partial windows and disabled collection.
+
+To compare the same depths during synthetic lighting replay, choose a new
+directory outside the checkout. The default six cycles cover every depth
+order once. For longer runs, specify a positive multiple of six.
+
+```sh
+out=$(mktemp -d)/lighting
+bash tools/macos/tests/bridge-latency.sh --sustain "$out" 6
+python3 tools/macos/tests/sustain.py "$out"
+```
+
+Each cycle starts `compare-raise` with 1,000 iterations per variant, waits
+90 ms and runs three independent probes. The replay process must still be
+running after the last probe and both variants must match the fixture.
+Process overlap alone cannot establish GPU saturation. Logging adds overhead.
+
+The second command recomputes `summary.json` on stdout from the saved logs
+and checks the fixture hash. Binary hashes in `inputs.json` record provenance.
+Each depth contributes 512 submissions per cycle after 32 warmups. `all`,
+`early` and `late` pool the full run, first third and last third respectively.
+`submissions_per_second` is the median probe rate from first measured submit
+to last callback. `median_process_p99_us` summarizes per-probe total P99.
+These measurements describe command buffers and cannot predict display FPS.

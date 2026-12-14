@@ -1,8 +1,13 @@
 #!/bin/bash
 set -euo pipefail
 root=$(cd "$(dirname "$0")/../../.." && pwd)
-if [[ $# -gt 1 || ( $# == 1 && "$1" != --windows ) ]]; then
-    echo 'Usage: bridge-latency.sh [--windows]' >&2
+if [[ ${1:-} == --sustain ]]; then
+    if [[ $# -lt 2 || $# -gt 3 ]]; then
+        echo 'Usage: bridge-latency.sh --sustain OUTPUT [cycles]' >&2
+        exit 2
+    fi
+elif [[ $# -gt 1 || ( $# == 1 && "$1" != --windows ) ]]; then
+    echo 'Usage: bridge-latency.sh [--windows | --sustain OUTPUT [cycles]]' >&2
     exit 2
 fi
 binary="$root/target/metal/x86_64-unix/winmac_metal.so"
@@ -81,6 +86,11 @@ OBJC
 } | clang -arch x86_64 -O2 -fobjc-arc -framework Metal -framework Foundation -x objective-c - -o "$work/check"
 export WINMAC_METAL_NO_CACHE=1 WINMAC_METAL_HITCH_MS=1 WINMAC_METAL_COMMIT_LOG=1 WINMAC_METAL_COMPLETION_EARLY=0
 export WINMAC_METAL_SERIAL_COMPUTE=direct WINMAC_BIND_REUSE=1 WINMAC_METAL_RESIDENCY_QUEUE=1 WINMAC_METAL_RESIDENCY_DETACH=1
+if [[ "${1:-}" == --sustain ]]; then
+    export WINMAC_METAL_TIMING_WINDOWS=0
+    python3 "$root/tools/macos/tests/sustain.py" "$2" --run "$work/check" "$binary" "$abi" "${3-6}"
+    exit 0
+fi
 if [[ "${1:-}" == --windows ]]; then
     unset WINMAC_METAL_COMMIT_LOG
     for depth in 1 2 3; do
