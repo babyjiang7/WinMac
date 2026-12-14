@@ -1,6 +1,10 @@
 #!/bin/bash
 set -euo pipefail
 root=$(cd "$(dirname "$0")/../../.." && pwd)
+if [[ $# -gt 1 || ( $# == 1 && "$1" != --windows ) ]]; then
+    echo 'Usage: bridge-latency.sh [--windows]' >&2
+    exit 2
+fi
 binary="$root/target/metal/x86_64-unix/winmac_metal.so"
 abi=$(awk '/^#define ABI /{print $3}' "$root/tools/macos/metal-bridge.sh")
 work=$(mktemp -d "${TMPDIR:-/tmp}/winmac-latency.XXXXXX")
@@ -77,6 +81,21 @@ OBJC
 } | clang -arch x86_64 -O2 -fobjc-arc -framework Metal -framework Foundation -x objective-c - -o "$work/check"
 export WINMAC_METAL_NO_CACHE=1 WINMAC_METAL_HITCH_MS=1 WINMAC_METAL_COMMIT_LOG=1 WINMAC_METAL_COMPLETION_EARLY=0
 export WINMAC_METAL_SERIAL_COMPUTE=direct WINMAC_BIND_REUSE=1 WINMAC_METAL_RESIDENCY_QUEUE=1 WINMAC_METAL_RESIDENCY_DETACH=1
+if [[ "${1:-}" == --windows ]]; then
+    unset WINMAC_METAL_COMMIT_LOG
+    for depth in 1 2 3; do
+        WINMAC_METAL_TIMING_WINDOWS=1 "$work/check" "$binary" "$abi" "$depth" > "$work/$depth.ns" 2> "$work/$depth.log" || { tail -12 "$work/$depth.log" >&2; exit 1; }
+        grep -q "verified abi=$abi depth=$depth samples=512 errors=0" "$work/$depth.log"
+        [[ $(grep -c 'sustain40 window ' "$work/$depth.log") == 2 ]]
+        [[ $(grep -c 'sustain40 window .* count=256 valid=256 ' "$work/$depth.log") == 2 ]]
+        if grep -q 'winmac_metal: cb ' "$work/$depth.log"; then exit 1; fi
+        python3 "$root/tools/macos/frame-pace.py" "$work/$depth.log" > "$work/$depth.json"
+    done
+    WINMAC_METAL_TIMING_WINDOWS=0 "$work/check" "$binary" "$abi" 1 > "$work/off.ns" 2> "$work/off.log"
+    if grep -q 'sustain40 window ' "$work/off.log"; then exit 1; fi
+    echo 'Bridge window checks passed'
+    exit 0
+fi
 for depth in 1 3; do
     "$work/check" "$binary" "$abi" "$depth" > "$work/$depth.ns" 2> "$work/$depth.log" || { tail -12 "$work/$depth.log" >&2; exit 1; }
     grep -q "verified abi=$abi depth=$depth samples=512 errors=0" "$work/$depth.log"

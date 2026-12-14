@@ -37,14 +37,22 @@ static void pace_residency(id<MTLResidencySet> set)
     if (start) pace_note(&pace_rc, now_ns()-start);
 }
 
+#include "sustain-window.h"
+
 static void commit_timed(id<MTLCommandBuffer> cb)
 {
-    int pace = pace_on(), trace = ct_on();
-    if (pace || trace) {
+    int pace = pace_on(), trace = ct_on(), sustain = sustain_on();
+    if (pace || trace || sustain) {
         double commit = tl_now();
-        if (pace) pace_max(&pace_peak, atomic_fetch_add(&pace_pending, 1)+1);
+        u64 depth = (pace || sustain) ? atomic_fetch_add(&pace_pending, 1)+1 : 0;
+        if (pace) pace_max(&pace_peak, depth);
         [cb addCompletedHandler:^(id<MTLCommandBuffer> done) {
-            if (pace) atomic_fetch_sub(&pace_pending, 1);
+            if (depth) atomic_fetch_sub(&pace_pending, 1);
+            if (sustain) {
+                double callback = tl_now();
+                double start = done.status == MTLCommandBufferStatusCompleted ? done.GPUStartTime : 0;
+                sustain_record(commit, start, start > 0 ? done.GPUEndTime : 0, callback, depth);
+            }
             if (!trace || done.status != MTLCommandBufferStatusCompleted) return;
             double start = done.GPUStartTime, end = done.GPUEndTime;
             if (!(start > 0 && end > start)) return;

@@ -53,7 +53,23 @@ def buffer_metrics(records):
     return dict(invalid=invalid, **{name: distribution(values) for name, values in stages.items()})
 
 
-def parse(lines):
+def sustain_metrics(windows):
+    fields = ("peak", "wait_p99_us", "gpu_p99_us", "callback_p99_us",
+              "total_p50_us", "total_p99_us", "total_max_us")
+    for row in windows:
+        if (row["count"] != 256 or not 0 <= row["valid"] <= row["count"]
+                or row["first_ns"] > row["last_ns"]
+                or max(row["total_p50_us"], row["total_p99_us"]) > row["total_max_us"]
+                or (row["valid"] > 2 and row["total_p50_us"] > row["total_p99_us"])):
+            raise ValueError("Invalid sustain40 window")
+    return dict(windows=len(windows), invalid=sum(row["count"]-row["valid"] for row in windows),
+                per_window={field: distribution(row[field] for row in windows if row["valid"])
+                            for field in fields},
+                worst=max((row for row in windows if row["valid"]),
+                          key=lambda row: row["total_p99_us"], default=None))
+
+
+def parse(lines, sustain=None):
     summaries, cold, displays = [], [], []
     submissions, sweeps, buffers = [], [], []
     ticks, hitches = {}, {}
@@ -61,7 +77,9 @@ def parse(lines):
     verified = translated = 0
     for line in lines:
         line = re.sub(r"\x1b\[[0-9;]*m", "", line)
-        if "winmac_metal: cb " in line:
+        if "sustain40 window " in line and sustain is not None:
+            sustain.append(numbers(line.split("sustain40 window ", 1)[1]))
+        elif "winmac_metal: cb " in line:
             record = buffer_record(line)
             if record:
                 buffers.append(record)
@@ -109,7 +127,7 @@ def parse(lines):
             if row["frame"] in target:
                 raise ValueError("Duplicate frame in telemetry")
             target[row["frame"]] = row
-    if len(summaries) < 2:
+    if len(summaries) < 2 and not sustain:
         raise ValueError("Need two or more complete frame summaries")
     return summaries, cold, displays, ticks, hitches, verified, translated, submissions, sweeps, buffers
 
@@ -225,9 +243,18 @@ if __name__ == "__main__":
     parser.add_argument("--span", action="append", default=[])
     args = parser.parse_args()
     try:
+        sustain = []
         with args.log.open(errors="replace") as logfile:
-            data = parse(logfile)
+            data = parse(logfile, sustain)
         spans = [tuple(map(int, item.split(":"))) for item in args.span]
-        print(json.dumps(report(data, spans), indent=2))
+        if spans and len(data[0]) < 2:
+            raise ValueError("Frame spans require at least two frame summaries")
+        if sustain and len(data[0]) < 2:
+            result = {}
+        else:
+            result = report(data, spans)
+        if sustain:
+            result["sustain40_entire_log"] = sustain_metrics(sustain)
+        print(json.dumps(result, indent=2))
     except (OSError, KeyError, ValueError) as error:
         parser.error(str(error))

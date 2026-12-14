@@ -26,6 +26,13 @@ static int ct_on(void) { return getenv("WINMAC_METAL_CPU_TIMES") != NULL; }
 @end
 int main(void) {
     @autoreleasepool {
+        if (sustain_on()) {
+            for (unsigned sample=0; sample<256; sample++)
+                sustain_record(1, 1.001, 1.003, 1.004+sample/1e6, 1+sample%3);
+            for (unsigned sample=0; sample<256; sample++)
+                sustain_record(1, 0, 0, 2, 1);
+            return 0;
+        }
         id<MTLDevice> gpu = MTLCreateSystemDefaultDevice();
         id<MTLCommandQueue> queue = [gpu newCommandQueue];
         id<MTLResidencySet> set = [gpu newResidencySetWithDescriptor:[MTLResidencySetDescriptor new] error:nil];
@@ -59,7 +66,22 @@ int main(void) {
     }
 }
 OBJC
-unset WINMAC_METAL_CPU_TIMES
+WINMAC_METAL_TIMING_WINDOWS=1 "$work/check" 2>"$work/tick.log"
+grep -q 'count=256 valid=256 peak=3 wait_p99_us=1000 gpu_p99_us=2000 callback_p99_us=1252 total_p50_us=4127 total_p99_us=4252 total_max_us=4255' "$work/tick.log"
+grep -q 'count=256 valid=0 peak=1 .*total_max_us=0' "$work/tick.log"
+python3 "$root/tools/macos/frame-pace.py" "$work/tick.log" > "$work/report.json"
+python3 - "$work/report.json" <<'PY'
+import json
+import sys
+from pathlib import Path
+
+summary = json.loads(Path(sys.argv[1]).read_text())["sustain40_entire_log"]
+assert summary["windows"] == 2 and summary["invalid"] == 256
+assert summary["per_window"]["total_p99_us"]["samples"] == 1
+assert summary["worst"]["total_p99_us"] == 4252
+PY
+if python3 "$root/tools/macos/frame-pace.py" "$work/tick.log" --span 1:2 > /dev/null 2>&1; then exit 1; fi
+unset WINMAC_METAL_CPU_TIMES WINMAC_METAL_TIMING_WINDOWS
 WINMAC_PACE_32=0 "$work/check"
 WINMAC_METAL_CPU_TIMES=1 WINMAC_PACE_32=1 "$work/check" 2>"$work/tick.log" || { cat "$work/tick.log"; exit 1; }
 WINMAC_PACE_32=1 "$work/check" 2>"$work/tick.log" || { cat "$work/tick.log"; exit 1; }
@@ -89,6 +111,17 @@ assert [buffers[key]["median"] for key in ("to_gpu_us","gpu_us","callback_us","t
 assert pace["buffer_record"]("winmac_metal: cb 42 12.30") is None
 assert buffers["kernel_us"]["median"] == 100
 assert "command_buffers" not in pace["analyze"](old,100,102)
+window = dict(count=256, valid=2, peak=2, first_ns=10, last_ns=20,
+              wait_p99_us=1, gpu_p99_us=2, callback_p99_us=1,
+              total_p50_us=5, total_p99_us=4, total_max_us=6)
+assert pace["sustain_metrics"]([window])["invalid"] == 254
+for wrong in (dict(count=255), dict(valid=257), dict(first_ns=21), dict(total_max_us=3)):
+    try:
+        pace["sustain_metrics"]([{**window, **wrong}])
+    except ValueError:
+        pass
+    else:
+        raise AssertionError("Invalid timing window accepted")
 assert pace["buffer_metrics"]([(4,10,0,0,20,30,40)])["kernel_us"] is None
 flow = pace["parse"]([before, middle, end,
     " INFO texture sweep frame=100 candidates=250 fixed=true over=0 sweep_us=1000",

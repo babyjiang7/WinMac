@@ -385,3 +385,32 @@ The x86_64 harness verifies synthetic compute results with one and three
 submissions allowed in flight. `cpu_submit_us` times the entire bridge
 call and overlaps the submission timeline. These limits describe queue
 depth, and the test does not measure display latency.
+
+### Sustained command buffer timing
+
+Set `WINMAC_METAL_TIMING_WINDOWS=1` before launch to log one summary per
+256 completions of command buffers submitted through `commit_timed`.
+This works independently of `WINMAC_PACE_32`. Leave `WINMAC_METAL_COMMIT_LOG`
+unset to avoid per-submission logs. Unset the new switch and restart to
+disable collection. The final partial window is omitted.
+
+Run `python3 tools/macos/frame-pace.py session.log`. A log containing only
+`sustain40 window` lines is sufficient. `sustain40_entire_log` always covers
+the whole file, even when `--span` selects a frame range for other metrics.
+Frame spans require at least two frame summaries.
+
+Each window reports the peak number of outstanding submissions observed
+at commit, P99 time to GPU start, GPU duration and callback delay, plus
+median, P99 and maximum time from pre-commit to callback. Durations are in
+microseconds. `first_ns` and `last_ns` bound the callback timestamps.
+`invalid` counts missing or out-of-order timing samples. Windows with no
+valid samples are excluded from timing distributions.
+
+`worst` selects the window with the highest total P99. `per_window`
+summarizes window statistics, so its percentiles cannot be read as pooled
+percentiles of individual submissions. Queue depth here counts command
+buffers, not frames on screen. Collection adds callback and sorting work.
+
+After building the bridge as above, run
+`bash tools/macos/tests/bridge-latency.sh --windows` to check one, two
+and three submissions in flight, partial windows and disabled collection.
