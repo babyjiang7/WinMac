@@ -290,3 +290,32 @@ Each full-grid path warms up four times and runs 1–1000 measured iterations
 timed iteration. A mismatch returns status 2. Timing excludes CPU setup,
 readback and control cases. These synthetic inputs cover selected lighting
 conditions and cannot establish frame rates or image quality in a game.
+
+## Two-light HairOnly comparison
+
+`compare-multi` uses the HairOnly cache entry and converter setup above.
+Choose a pattern with active hair tiles. The test uses two active lights,
+each with two mask planes at 832×464. It checks that each light affects
+its own output and that disabling one preserves the other.
+
+```sh
+tool=tools/macos/frame-replay.sh
+out=$(mktemp -d)
+"$tool" masks "$out/center.wmf2" center
+"$tool" compare-multi "$hair" "$out/center.wmf2" 4 "$out/pair"
+```
+
+The three timed paths are `original`, `lighting` and `multi`. The last
+changes how the shader reads the light list and reuses sampler handles.
+All three process the same two lights. Each warms up four times before
+rotating through 1–1000 measured iterations per path (default 100).
+
+The controls exercise an empty list, a patterned shadow texture, both
+lights packed into one word, separate index words, alternating per-tile
+selection and bounded dispatch. The optional new directory receives
+`report.json`, four preview PNGs and one binary per path. Each binary
+stores four screen-ordered planes, two per light. Compare the binary
+files for exact output. A timed-path output mismatch returns status 2.
+
+Review both median and P99 GPU times. The synthetic workloads do not
+measure frame pacing or establish visual equivalence in actual scenes.

@@ -243,7 +243,8 @@ int main(int argc, char **argv)
             return 0;
         }
         BOOL exchange = [mode isEqual:@"compare-exchange"] || [mode isEqual:@"compare-ballot"];
-        BOOL masks = exchange || [mode isEqual:@"compare-masks"] || [mode isEqual:@"compare-mask-lighting"];
+        BOOL masks = exchange || [mode isEqual:@"compare-masks"] || [mode isEqual:@"compare-mask-lighting"] ||
+                     [mode isEqual:@"compare-multi"];
         if (masks || [mode isEqual:@"compare-shadow"]) {
             check(argc >= 4 && argc <= 6, @"Expected axis, file and optional count and output directory");
             NSDictionary *sample = load(absolute_path(@(argv[3])));

@@ -39,7 +39,7 @@ if [ "$rebuild" = 1 ]; then
     trap - EXIT
 fi
 if [ "${1:-}" = trace ]; then export MTL_CAPTURE_ENABLED=1; fi
-if [ "${1:-}" = compare-exchange ] || [ "${1:-}" = compare-ballot ]; then
+if [ "${1:-}" = compare-exchange ] || [ "${1:-}" = compare-ballot ] || [ "${1:-}" = compare-multi ]; then
     mode=$1
     if [ $# -lt 3 ] || [ $# -gt 5 ]; then
         echo "$mode HAIR_VSH2 MASK_FILE [iterations [new-output-directory]]" >&2

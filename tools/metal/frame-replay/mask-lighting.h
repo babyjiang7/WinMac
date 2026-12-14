@@ -1,8 +1,9 @@
 static BOOL maskLighting(id<MTLCommandQueue> queue,MTLComputePipelineDescriptor *descriptor,
-    id<MTLComputePipelineState> original,NSString *path,NSDictionary *sample,BOOL hair,int count,NSString *output)
+    id<MTLComputePipelineState> original,NSString *path,NSDictionary *sample,BOOL hair,int count,NSString *output,BOOL multi)
 {
     id<MTLDevice> gpu=queue.device;
     const unsigned width=832,height=464,groups=104*58;
+    const unsigned sources=multi?2:1, capacity=groups*sources;
     const uint32_t *classes=[sample[@"flags"] bytes];
     unsigned eligible=0;
     for (unsigned index=0;index<52*29;index++) {
@@ -71,7 +72,8 @@ static BOOL maskLighting(id<MTLCommandQueue> queue,MTLComputePipelineDescriptor 
     slots[0].view=shadow.gpuResourceID._impl;
     void (^setShadow)(float)=^(float value) {
         float pixels[16*16*4];
-        for (unsigned index=0;index<16*16*4;index++) pixels[index]=value;
+        for (unsigned index=0;index<16*16*4;index++)
+            pixels[index]=value<0 ? (float)((index/4*7)%19)/18.f : value;
         [shadow replaceRegion:MTLRegionMake2D(0,0,16,16) mipmapLevel:0 withBytes:pixels bytesPerRow:16*16];
     };
     setShadow(0.75f);
@@ -92,13 +94,13 @@ static BOOL maskLighting(id<MTLCommandQueue> queue,MTLComputePipelineDescriptor 
     typed(global+13,bind(global+13,65536));
     id<MTLBuffer> counters=bind(local+7,65536);
     typed(local+7,counters);
-    id<MTLBuffer> jobs=bind(local+8,groups*16+256);
-    id<MTLBuffer> mapping=bind(local+9,groups*16+256);
+    id<MTLBuffer> jobs=bind(local+8,capacity*16+256);
+    id<MTLBuffer> mapping=bind(local+9,capacity*16+256);
     float *camera=bind(local+4,65536).contents;
     camera[2]=1;camera[7]=1;camera[12]=1;
     camera[17]=width;camera[18]=height;camera[19]=1.0f/width;camera[20]=1.0f/height;
     uint32_t *config=bind(global+178,65536).contents;
-    config[20]=width/8;config[21]=groups;config[22]=0;config[24]=256;
+    config[20]=width/8;config[21]=capacity;config[22]=0;config[24]=256;
     uint32_t *lights=bind(global+27,65536).contents;
     lights[21]=511;
     uint32_t *light=lights+23*128;
@@ -106,6 +108,15 @@ static BOOL maskLighting(id<MTLCommandQueue> queue,MTLComputePipelineDescriptor 
     light[3]=0x3000;light[5]=0x3c003c00;light[11]=0x3c003c00;
     ((float *)light)[14]=1;
     light[34]=0x48004800;
+    uint32_t *second=lights+55*128;
+    memcpy(second,light,512);
+    lights[32*128+21]=511;
+    if (multi) {
+        uint32_t *offsets=bind(local+3,65536).contents;
+        offsets[2]=width;
+        second[21]=1;
+        second[3]=0x3400;
+    }
     MTLTextureDescriptor *volume=[MTLTextureDescriptor new];
     volume.textureType=MTLTextureType3D;
     volume.pixelFormat=MTLPixelFormatR32Float;
@@ -116,21 +127,26 @@ static BOOL maskLighting(id<MTLCommandQueue> queue,MTLComputePipelineDescriptor 
     check(indices!=nil,@"Missing light list");
     [resources addObject:indices];
     NSMutableData *list=[NSMutableData dataWithLength:104*58*12];
-    for (unsigned index=0;index<104*58;index++) ((uint32_t *)list.mutableBytes)[104*58+index]=(1u<<23)|1;
+    uint32_t *words=list.mutableBytes;
+    for (unsigned index=0;index<groups;index++) {
+        words[index]=multi?1u<<16:0;
+        words[groups+index]=(1u<<23)|1;
+        words[2*groups+index]=multi?words[groups+index]:0;
+    }
     MTLRegion volumeRegion=MTLRegionMake3D(0,0,0,104,58,3);
     [indices replaceRegion:volumeRegion mipmapLevel:0 slice:0 withBytes:list.bytes bytesPerRow:416 bytesPerImage:416*58];
     slots[local+5]=(MatrixDescriptor){0,flags.gpuResourceID._impl,0};
     slots[local+6]=(MatrixDescriptor){0,indices.gpuResourceID._impl,0};
     NSMutableArray *targets=[NSMutableArray array];
-    NSMutableData *sentinel=[NSMutableData dataWithLength:width*height*4];
+    NSMutableData *sentinel=[NSMutableData dataWithLength:width*height*sources*4];
     memset(sentinel.mutableBytes,0x55,sentinel.length);
     for (int index=0;index<3;index++) {
-        id<MTLTexture> target=image(width,height,MTLPixelFormatR32Float);
+        id<MTLTexture> target=image(width,height*sources,MTLPixelFormatR32Float);
         slots[local+12+index]=(MatrixDescriptor){0,target.gpuResourceID._impl,0};
         [targets addObject:target];
     }
     NSData *arguments=[NSData dataWithBytes:root length:sizeof root];
-    MTLRegion region=MTLRegionMake2D(0,0,width,height);
+    MTLRegion region=MTLRegionMake2D(0,0,width,height*sources);
     __block BOOL bounded=NO;
     double (^run)(id<MTLComputePipelineState>)=^double(id<MTLComputePipelineState> state) {
         memset(counters.contents,0,counters.length);
@@ -161,15 +177,16 @@ static BOOL maskLighting(id<MTLCommandQueue> queue,MTLComputePipelineDescriptor 
             [planes addObject:data];
         }
         const uint32_t *tiles=[planes[2] bytes], *counts=counters.contents;
-        check(counts[0]<=groups && counts[4]<=groups && counts[5]<=groups,@"Invalid tile counters");
+        check(counts[0]<=capacity && counts[4]<=capacity && counts[5]<=capacity,@"Invalid tile counters");
         NSMutableData *result=[NSMutableData dataWithLength:sentinel.length*2];
         uint32_t *resolved=result.mutableBytes;
         memset(resolved,0xff,result.length);
         unsigned written=0,allocated=0;
-        uint8_t seen[104*58]={};
+        uint8_t seen[104*58*2]={};
+        for (unsigned source=0;source<sources;source++)
         for (unsigned tile=0;tile<groups;tile++) {
             unsigned col=tile%104,row=tile/104;
-            uint32_t entry=tiles[row*width+col];
+            uint32_t entry=tiles[row*width+col+source*104];
             if (entry==0x55555555) continue;
             check(!!(classes[(row/2)*52+col/2]&64)==hair,@"Unexpected tile write");
             written++;
@@ -185,7 +202,7 @@ static BOOL maskLighting(id<MTLCommandQueue> queue,MTLComputePipelineDescriptor 
                     unsigned offset=lane/8*width+lane%8;
                     uint32_t value=entry<256 ? entry : pixels[(slot/104*width+slot%104)*8+offset];
                     check(value!=0x55555555,@"Unwritten mask pixel");
-                    resolved[(row*width+col)*8+offset+plane*width*height]=value;
+                    resolved[(row*width+col)*8+offset+(plane+source*2)*width*height]=value;
                 }
             }
         }
@@ -194,7 +211,7 @@ static BOOL maskLighting(id<MTLCommandQueue> queue,MTLComputePipelineDescriptor 
         check(written==expected && allocated==counts[0],@"Missing mask tiles");
         return result;
     };
-    NSArray *names=hair ? @[@"original",@"uniform",@"ballot",@"lighting"] : @[@"original"];
+    NSArray *names=hair ? (multi ? @[@"original",@"lighting",@"multi"] : @[@"original",@"uniform",@"ballot",@"lighting"]) : @[@"original"];
     NSMutableDictionary *states=[@{@"original":original} mutableCopy], *times=[NSMutableDictionary dictionary];
     for (NSString *name in names) {
         times[name]=[NSMutableArray array];
@@ -209,27 +226,56 @@ static BOOL maskLighting(id<MTLCommandQueue> queue,MTLComputePipelineDescriptor 
         states[name]=state;
     }
     run(original);
-    NSData *baseline=resolve(eligible);
+    unsigned total=eligible*sources;
+    NSData *baseline=resolve(total);
     unsigned allocated=((uint32_t *)counters.contents)[0];
-    check(allocated==eligible,@"Missing detailed shadow writes");
+    check(allocated==total,@"Missing detailed shadow writes");
     setShadow(0.25f);
     run(original);
-    NSData *control=resolve(eligible);
-    unsigned responsive=0;
-    for (unsigned index=0;index<width*height*2;index++)
-        responsive+=((const uint32_t *)control.bytes)[index]!=((const uint32_t *)baseline.bytes)[index];
-    check(responsive>0,@"Shadow texture had no effect");
+    NSData *control=resolve(total);
+    unsigned responsive=0,perLight=width*height*2;
+    NSMutableArray *responses=[NSMutableArray array];
+    for (unsigned source=0;source<sources;source++) {
+        unsigned changed=0;
+        for (unsigned index=source*perLight;index<(source+1)*perLight;index++)
+            changed+=((const uint32_t *)control.bytes)[index]!=((const uint32_t *)baseline.bytes)[index];
+        check(changed>0,@"Shadow texture had no effect");
+        [responses addObject:@(changed)];
+        responsive+=changed;
+    }
+    for (NSString *name in names) @autoreleasepool {
+        run(states[name]);
+        check([control isEqual:resolve(total)],@"Changed shadow input mismatch");
+    }
+    if (multi) {
+        check(memcmp(baseline.bytes,(const uint32_t *)baseline.bytes+perLight,perLight*4)!=0,@"Identical light planes");
+        setShadow(-1);
+        run(original);
+        NSData *patterned=resolve(total);
+        check(![patterned isEqual:baseline] && ![patterned isEqual:control],@"Missing textured shadow response");
+        for (NSString *name in names) @autoreleasepool {
+            run(states[name]);
+            check([patterned isEqual:resolve(total)],@"Textured shadow mismatch");
+        }
+    }
     setShadow(0.75f);
-    light[21]=511;
-    run(original);
-    resolve(0);
-    light[21]=0;
-    [indices replaceRegion:MTLRegionMake3D(0,0,1,104,58,1) mipmapLevel:0 slice:0 withBytes:list.bytes bytesPerRow:416 bytesPerImage:416*58];
-    run(original);
-    resolve(0);
-    memcpy(lights+55*128,light,512);
-    lights[32*128+21]=511;
+    for (unsigned disabled=0;disabled<sources;disabled++) {
+        uint32_t *record=disabled?second:light;
+        record[21]=511;
+        NSMutableData *expected=[baseline mutableCopy];
+        memset((uint32_t *)expected.mutableBytes+disabled*perLight,0xff,perLight*4);
+        for (NSString *name in names) @autoreleasepool {
+            run(states[name]);
+            check([expected isEqual:resolve(total-eligible)],@"Disabling a light affected other masks");
+        }
+        record[21]=disabled;
+    }
     NSMutableData *longList=[NSMutableData dataWithLength:list.length];
+    [indices replaceRegion:volumeRegion mipmapLevel:0 slice:0 withBytes:longList.bytes bytesPerRow:416 bytesPerImage:416*58];
+    for (NSString *name in names) @autoreleasepool {
+        run(states[name]);
+        resolve(0);
+    }
     for (unsigned index=0;index<groups;index++) {
         ((uint32_t *)longList.mutableBytes)[index]=1u<<16;
         ((uint32_t *)longList.mutableBytes)[2*groups+index]=(1u<<23)|1;
@@ -237,17 +283,54 @@ static BOOL maskLighting(id<MTLCommandQueue> queue,MTLComputePipelineDescriptor 
     [indices replaceRegion:volumeRegion mipmapLevel:0 slice:0 withBytes:longList.bytes bytesPerRow:416 bytesPerImage:416*58];
     for (NSString *name in names) @autoreleasepool {
         run(states[name]);
-        check([baseline isEqual:resolve(eligible)],@"Second light word changed the resolved masks");
+        NSData *expected=baseline;
+        if (multi) {
+            NSMutableData *isolated=[baseline mutableCopy];
+            memset(isolated.mutableBytes,0xff,perLight*4);
+            expected=isolated;
+        }
+        check([expected isEqual:resolve(eligible)],@"Second light word changed the resolved masks");
+    }
+    if (multi) {
+        memcpy(lights+24*128,second,512);
+        uint32_t *packed=longList.mutableBytes;
+        for (unsigned tile=0;tile<groups;tile++) {
+            packed[tile]=0;
+            packed[groups+tile]=1|(1u<<23)|(1u<<24);
+            packed[2*groups+tile]=0;
+        }
+        [indices replaceRegion:volumeRegion mipmapLevel:0 slice:0 withBytes:longList.bytes bytesPerRow:416 bytesPerImage:416*58];
+        for (NSString *name in names) @autoreleasepool {
+            run(states[name]);
+            check([baseline isEqual:resolve(total)],@"Packed light traversal mismatch");
+        }
+        NSMutableData *mixed=[baseline mutableCopy];
+        for (unsigned tile=0;tile<groups;tile++) {
+            unsigned col=tile%104,row=tile/104,source=(col+row)&1;
+            packed[tile]=words[tile];
+            packed[groups+tile]=source?1:words[groups+tile];
+            packed[2*groups+tile]=source?words[2*groups+tile]:1;
+            for (unsigned plane=0;plane<2;plane++)
+                for (unsigned line=0;line<8;line++) {
+                    unsigned offset=(2*(1-source)+plane)*width*height+(row*8+line)*width+col*8;
+                    memset((uint32_t *)mixed.mutableBytes+offset,0xff,8*4);
+                }
+        }
+        [indices replaceRegion:volumeRegion mipmapLevel:0 slice:0 withBytes:longList.bytes bytesPerRow:416 bytesPerImage:416*58];
+        for (NSString *name in names) @autoreleasepool {
+            run(states[name]);
+            check([mixed isEqual:resolve(eligible)],@"Per-tile light selection mismatch");
+        }
     }
     [indices replaceRegion:volumeRegion mipmapLevel:0 slice:0 withBytes:list.bytes bytesPerRow:416 bytesPerImage:416*58];
     maskPrepare(gpu,1,hair?0x62263841688637baull:0x79cff452a9d03aefull);
     check(maskPipeline!=nil,@"Cannot verify bounded lighting");
     bounded=YES;
     run(states[names.lastObject]);
-    check([baseline isEqual:resolve(eligible)],@"Bounded dispatch changed the resolved masks");
+    check([baseline isEqual:resolve(total)],@"Bounded dispatch changed the resolved masks");
     bounded=NO;
     maskRelease(1);
-    printf("active=%u allocated=%u shadow_response=%u no_light=0 disabled=0\n",eligible,allocated,responsive);
+    printf("active=%u allocated=%u shadow_response=%u no_light=0 disabled=%u\n",eligible,allocated,responsive,total-eligible);
     NSMutableDictionary *runs=[NSMutableDictionary dictionary];
     BOOL match=YES;
     for (int iteration=-4;iteration<count;iteration++) {
@@ -256,9 +339,9 @@ static BOOL maskLighting(id<MTLCommandQueue> queue,MTLComputePipelineDescriptor 
             double elapsed=run(states[name]);
             if (iteration>=0) [times[name] addObject:@(elapsed)];
             if (iteration!=count-1 && iteration!=-1) continue;
-            NSData *pixels=resolve(eligible);
+            NSData *pixels=resolve(total);
             unsigned changed=0;
-            for (unsigned index=0;index<width*height*2;index++)
+            for (unsigned index=0;index<perLight*sources;index++)
                 changed+=((const uint32_t *)pixels.bytes)[index]!=((const uint32_t *)baseline.bytes)[index];
             match &= changed==0;
             if (iteration==-1) continue;
@@ -272,7 +355,7 @@ static BOOL maskLighting(id<MTLCommandQueue> queue,MTLComputePipelineDescriptor 
         }
     }
     if (output) {
-        for (unsigned plane=0;plane<2;plane++) {
+        for (unsigned plane=0;plane<2*sources;plane++) {
             NSMutableData *preview=[NSMutableData dataWithLength:width*height*4];
             uint32_t *pixels=preview.mutableBytes;
             const uint32_t *mask=(const uint32_t *)baseline.bytes+plane*width*height;
@@ -283,7 +366,9 @@ static BOOL maskLighting(id<MTLCommandQueue> queue,MTLComputePipelineDescriptor 
         }
         NSDictionary *report=@{@"device":gpu.name,@"synthetic":@YES,@"pattern":sample[@"pattern"],@"hair":@(hair),
             @"active_tiles":@(eligible),@"allocated_tiles":@(allocated),@"shadow_response":@(responsive),
-            @"width":@(width),@"height":@(height),@"light_indices":@[@0,@23],@"second_word_match":@YES,@"disabled_tiles":@0,
+            @"width":@(width),@"height":@(height),@"light_indices":multi?@[@0,@23,@32,@55]:@[@0,@23],
+            @"responses":responses,@"second_word_match":@YES,@"disabled_tiles":@(total-eligible),
+            @"active_lights":@(sources),@"packed_checked":@(multi),@"patterned_checked":@(multi),
             @"no_light_tiles":@0,@"bounded_match":@YES,@"match":@(match),@"runs":runs};
         NSData *json=[NSJSONSerialization dataWithJSONObject:report options:NSJSONWritingPrettyPrinted error:nil];
         check([json writeToFile:[output stringByAppendingPathComponent:@"report.json"] options:NSDataWritingWithoutOverwriting error:nil],@"Cannot save lighting report");
