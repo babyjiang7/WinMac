@@ -197,7 +197,8 @@ fn graphics(g: &GraphicsState) -> Result<(RenderTargets, DepthArgs, bool, Raster
     let blend = host_blend(&g.blend, &g.targets);
     let independent = blend.IndependentBlendEnable.as_bool();
     for i in 0..(g.targets.NumRenderTargets as usize).min(8) {
-        let format = format::pixel(g.targets.RTFormats[i].0 as u32);
+        // As the target textures are made (`format::target`).
+        let format = format::target(g.targets.RTFormats[i].0 as u32);
         if format == mtl::INVALID && g.targets.RTFormats[i].0 != 0 {
             return Err("a target format Metal has not");
         }
@@ -394,6 +395,7 @@ impl MetalPipeline {
                     static_samplers: compute_samplers,
                 }))
                 }
+                Err(_) if crate::metal::not_cached() => None,
                 Err(e) => {
                     tracing::warn!(error = %e, ?shaders, "metal: compute pipeline refused");
                     refuse(2, "compute pipeline", shaders)
@@ -470,6 +472,7 @@ impl MetalPipeline {
         };
         let pipeline = match result {
             Ok(p) => p,
+            Err(_) if crate::metal::not_cached() => return None,
             Err(e) => {
                 tracing::warn!(error = %e, ?shaders, "metal: render pipeline refused");
                 return refuse(2, "render pipeline", shaders);

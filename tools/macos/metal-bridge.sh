@@ -57,13 +57,15 @@ dll="$out/x86_64-windows/winmac_metal.dll"
 #include <stdint.h>
 #include <stdio.h>
 #include <string.h>
+#include <sys/stat.h>
 #include <unistd.h>
+#include <dirent.h>
 
 typedef uint32_t NTSTATUS;
 typedef uint64_t u64;
 
 // Raised whenever an entry, an argument struct or a stream command changes.
-#define ABI 28
+#define ABI 31
 
 static id<MTLDevice> device;
 static id<MTLCommandQueue> queue;
@@ -77,90 +79,177 @@ static int mfx_fg_enabled;
 static id<MTLResidencySet> residency;
 static os_unfair_lock residency_lock = OS_UNFAIR_LOCK_INIT;
 static int residency_dirty;
-// Metal IR (converted MTLLibrary + reflection) and MTLBinaryArchive disk cache.
+// Metal IR (converted MTLLibrary + reflection) and MTLBinaryArchive disk cache, in a folder named by the GPU family
+// and the converter: the folder WINMAC_METAL_CACHE names (0: none), else WINMAC_CACHE_DIR, else the one WinMac
+// passes at init (its cache folder's `metal`). WINMAC_METAL_NO_CACHE: none.
+//
+// The compiled pipelines are kept as batches: new pipelines go into an archive of their own, written out alone
+// (`pipelines-*.metallib`), and every batch on disk is read back at the start. Writing one archive of every pipeline
+// again after each batch took longer each time (1.4 s for 105 MB, the bridge's lock held meanwhile, every 8 s of a
+// first run).
 static NSString *ir_cache_dir;
-static NSString *archive_path;
+static NSString *archive_root;
 static NSMutableDictionary<NSString *, NSArray *> *ir_cache;
 static os_unfair_lock ir_cache_lock = OS_UNFAIR_LOCK_INIT;
-static id<MTLBinaryArchive> binary_archive;
+// The batch new pipelines are added to, how many it holds, and every archive a pipeline is looked up in (the batch
+// last). Changed under the write lock; read under the read lock.
+static id<MTLBinaryArchive> archive_batch;
+static u64 archive_batch_count;
+static NSArray<id<MTLBinaryArchive>> *archive_lookup;
 static pthread_rwlock_t archive_lock = PTHREAD_RWLOCK_INITIALIZER;
 static dispatch_queue_t archive_save_queue;
-static _Atomic u64 archive_dirty_count, archive_save_scheduled;
+static _Atomic u64 archive_dirty_count, archive_save_scheduled, archive_saves;
 static int gpu_family;
 static id<MTLBuffer> ambient_cells, ambient_points;
 static BOOL ambient_large_groups; // initialized by ambient_pipeline's dispatch_once
 
-static void init_cache(void)
+// More batch files than this at the start: they are all removed and the archive starts again (macOS keeps compiled
+// functions in a cache of its own, so the pipelines come back quickly). About one file a minute of a first run.
+#define ARCHIVE_MAX_FILES 256
+// A batch is written out at this many pipelines, or this long after its first.
+#define ARCHIVE_BATCH 256
+#define ARCHIVE_BATCH_SECONDS 30
+
+// `raw` as an absolute POSIX folder into `buf` (a Wine `Z:\...` path is turned into one): 1, else 0.
+static int posix_folder(const char *raw, char *buf, size_t size)
+{
+    if (!raw || !raw[0]) return 0;
+    size_t i = 0, o = 0;
+    if ((raw[0] == 'Z' || raw[0] == 'z') && raw[1] == ':') i = 2;
+    for (; raw[i] && o + 1 < size; i++) buf[o++] = raw[i] == '\\' ? '/' : raw[i];
+    buf[o] = 0;
+    return buf[0] == '/';
+}
+
+// What names the converter: its file's size and time, so a converter of another D3DMetal never reads IR the old
+// one wrote.
+static u64 converter_id(void)
+{
+    struct stat st;
+    const char *path = getenv("WINMAC_MSC_LIB");
+    if (!path || stat(path, &st) != 0) return 0;
+    u64 h = 0xcbf29ce484222325ull;
+    u64 parts[3] = {(u64)st.st_size, (u64)st.st_mtimespec.tv_sec, (u64)st.st_mtimespec.tv_nsec};
+    for (int i = 0; i < 3; i++) { h ^= parts[i]; h *= 0x100000001b3ull; }
+    return h;
+}
+
+static void save_archive_at_exit(void);
+
+static void init_cache(const char *given)
 {
     for (gpu_family = 1010; gpu_family > 1001 && ![device supportsFamily:(MTLGPUFamily)gpu_family]; gpu_family--) {}
     ir_cache = [NSMutableDictionary new];
     if (getenv("WINMAC_METAL_NO_CACHE")) return;
-    const char *raw = getenv("WINMAC_METAL_CACHE");
-    if (!raw || !raw[0]) raw = getenv("WINMAC_CACHE_DIR");
-    if (!raw || !raw[0]) return;
-    // Convert Wine Z:\... paths to POSIX /...
+    const char *named = getenv("WINMAC_METAL_CACHE");
+    if (named && !strcmp(named, "0")) return;
     char buf[1024];
-    size_t i = 0, o = 0;
-    if ((raw[0] == 'Z' || raw[0] == 'z') && raw[1] == ':') i = 2;
-    for (; raw[i] && o + 1 < sizeof(buf); i++) buf[o++] = raw[i] == '\\' ? '/' : raw[i];
-    buf[o] = 0;
-    if (buf[0] != '/') return;
+    if (!posix_folder(named, buf, sizeof buf) && !posix_folder(getenv("WINMAC_CACHE_DIR"), buf, sizeof buf)
+        && !posix_folder(given, buf, sizeof buf))
+        return;
     NSString *base = [NSString stringWithUTF8String:buf];
-    NSString *tag = [NSString stringWithFormat:@"metal-cache-v1-f%d", gpu_family];
+    NSString *tag = [NSString stringWithFormat:@"metal-cache-v2-f%d-c%016llx", gpu_family, converter_id()];
     NSString *root = [base stringByAppendingPathComponent:tag];
-    ir_cache_dir = [root stringByAppendingPathComponent:@"ir"];
-    archive_path = [root stringByAppendingPathComponent:@"pipelines.metallib"];
+    NSFileManager *fm = [NSFileManager defaultManager];
     NSError *err = nil;
-    if (![[NSFileManager defaultManager] createDirectoryAtPath:ir_cache_dir withIntermediateDirectories:YES attributes:nil error:&err]) {
-        ir_cache_dir = nil;
-        archive_path = nil;
+    if (![fm createDirectoryAtPath:[root stringByAppendingPathComponent:@"ir"] withIntermediateDirectories:YES attributes:nil error:&err]) {
+        fprintf(stderr, "winmac_metal: no shader cache at %s: %s\n", root.UTF8String, err.localizedDescription.UTF8String ?: "?");
         return;
     }
-    archive_save_queue = dispatch_queue_create("winmac.metal.archive_save", DISPATCH_QUEUE_SERIAL);
-    MTLBinaryArchiveDescriptor *bd = [MTLBinaryArchiveDescriptor new];
-    if ([[NSFileManager defaultManager] fileExistsAtPath:archive_path]) {
-        bd.url = [NSURL fileURLWithPath:archive_path];
-        binary_archive = [device newBinaryArchiveWithDescriptor:bd error:&err];
-        if (!binary_archive) {
-            fprintf(stderr, "winmac_metal: binary archive reload failed (%s), starting fresh\n",
-                    err.localizedDescription.UTF8String ?: "?");
-            bd.url = nil;
-            binary_archive = [device newBinaryArchiveWithDescriptor:bd error:&err];
+    ir_cache_dir = [root stringByAppendingPathComponent:@"ir"];
+    archive_root = root;
+    NSMutableArray *names = [NSMutableArray new];
+    for (NSString *name in [fm contentsOfDirectoryAtPath:root error:nil])
+        if ([name hasPrefix:@"pipelines"] && [name hasSuffix:@".metallib"]) [names addObject:name];
+    if (names.count > ARCHIVE_MAX_FILES) {
+        fprintf(stderr, "winmac_metal: %lu pipeline archives: removed, they are made again\n", (unsigned long)names.count);
+        for (NSString *name in names) unlink([root stringByAppendingPathComponent:name].UTF8String);
+        [names removeAllObjects];
+    }
+    NSMutableArray<id<MTLBinaryArchive>> *list = [NSMutableArray new];
+    u64 refused = 0;
+    for (NSString *name in names) {
+        NSString *path = [root stringByAppendingPathComponent:name];
+        MTLBinaryArchiveDescriptor *bd = [MTLBinaryArchiveDescriptor new];
+        bd.url = [NSURL fileURLWithPath:path];
+        id<MTLBinaryArchive> a = [device newBinaryArchiveWithDescriptor:bd error:&err];
+        if (a) {
+            [list addObject:a];
+        } else {
+            // Made by another macOS or GPU driver: of no use again.
+            unlink(path.UTF8String);
+            refused++;
         }
+    }
+    archive_batch = [device newBinaryArchiveWithDescriptor:[MTLBinaryArchiveDescriptor new] error:&err];
+    if (!archive_batch) return;
+    [list addObject:archive_batch];
+    archive_lookup = [list copy];
+    archive_save_queue = dispatch_queue_create("winmac.metal.archive_save", DISPATCH_QUEUE_SERIAL);
+    // The last batch too, when the title quits before its time is up.
+    atexit(save_archive_at_exit);
+    fprintf(stderr, "winmac_metal: shader cache %s: %lu pipeline archives read%s\n", root.UTF8String,
+            (unsigned long)(list.count - 1), refused ? ", some made by another macOS removed" : "");
+}
+
+// Writes out the batch of new pipelines, if it has any, and starts the next. `at_exit`: only if the lock is free
+// (a thread stopped at the exit may hold it), else nothing.
+static void save_archive(int at_exit)
+{
+    if (!archive_batch || !archive_root) return;
+    atomic_store(&archive_dirty_count, 0);
+    if (at_exit) {
+        if (pthread_rwlock_trywrlock(&archive_lock) != 0) return;
     } else {
-        binary_archive = [device newBinaryArchiveWithDescriptor:bd error:&err];
+        pthread_rwlock_wrlock(&archive_lock);
+    }
+    id<MTLBinaryArchive> full = archive_batch_count ? archive_batch : nil;
+    id<MTLBinaryArchive> next = full ? [device newBinaryArchiveWithDescriptor:[MTLBinaryArchiveDescriptor new] error:nil] : nil;
+    if (next) {
+        archive_batch = next;
+        archive_batch_count = 0;
+        archive_lookup = [archive_lookup arrayByAddingObject:next];
+    }
+    pthread_rwlock_unlock(&archive_lock);
+    if (!next) return;
+    // `full` takes no more pipelines. Written under the read lock: lookups go on, only additions to the next batch
+    // wait for it.
+    u64 n = atomic_fetch_add(&archive_saves, 1);
+    NSString *name = [NSString stringWithFormat:@"pipelines-%llx-%d-%llu.metallib", (u64)time(NULL), (int)getpid(), n];
+    NSString *path = [archive_root stringByAppendingPathComponent:name];
+    NSString *tmp = [path stringByAppendingString:@".tmp"];
+    NSError *err = nil;
+    if (at_exit) {
+        if (pthread_rwlock_tryrdlock(&archive_lock) != 0) return;
+    } else {
+        pthread_rwlock_rdlock(&archive_lock);
+    }
+    BOOL ok = [full serializeToURL:[NSURL fileURLWithPath:tmp] error:&err];
+    pthread_rwlock_unlock(&archive_lock);
+    if (ok) {
+        rename(tmp.UTF8String, path.UTF8String);
+    } else {
+        unlink(tmp.UTF8String);
+        static _Atomic int said;
+        if (atomic_fetch_add(&said, 1) < 2)
+            fprintf(stderr, "winmac_metal: a pipeline archive was not written: %s\n", err.localizedDescription.UTF8String ?: "?");
     }
 }
 
-static void save_archive_now(void)
-{
-    if (!binary_archive || !archive_path) return;
-    u64 dirty = atomic_exchange(&archive_dirty_count, 0);
-    if (!dirty) return;
-    NSString *tmp = [NSString stringWithFormat:@"%@.tmp.%d", archive_path, (int)getpid()];
-    NSURL *tmp_url = [NSURL fileURLWithPath:tmp];
-    NSError *err = nil;
-    pthread_rwlock_wrlock(&archive_lock);
-    BOOL ok = [binary_archive serializeToURL:tmp_url error:&err];
-    pthread_rwlock_unlock(&archive_lock);
-    if (ok) {
-        rename(tmp.UTF8String, archive_path.UTF8String);
-    } else {
-        unlink(tmp.UTF8String);
-    }
-}
+static void save_archive_now(void) { save_archive(0); }
+static void save_archive_at_exit(void) { save_archive(1); }
 
 static void mark_archive_dirty(void)
 {
     u64 n = atomic_fetch_add(&archive_dirty_count, 1) + 1;
     if (!archive_save_queue) return;
-    if (n >= 128 && atomic_exchange(&archive_save_scheduled, 1) == 0) {
+    if (n >= ARCHIVE_BATCH && atomic_exchange(&archive_save_scheduled, 1) == 0) {
         dispatch_async(archive_save_queue, ^{
             save_archive_now();
             atomic_store(&archive_save_scheduled, 0);
         });
     } else if (atomic_exchange(&archive_save_scheduled, 1) == 0) {
-        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 8LL * NSEC_PER_SEC), archive_save_queue, ^{
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, ARCHIVE_BATCH_SECONDS * NSEC_PER_SEC), archive_save_queue, ^{
             save_archive_now();
             atomic_store(&archive_save_scheduled, 0);
         });
@@ -176,7 +265,8 @@ static _Atomic u64 *completion_word;
 // WINMAC_METAL_CPU_TIMES=1: GPU busy time and the idle gaps between one command buffer's end and the next one's start.
 static os_unfair_lock gap_lock = OS_UNFAIR_LOCK_INIT;
 static double gap_last_end;
-static _Atomic u64 gap_busy_ns, gap_idle_ns, gap_big_ns, gap_big_n, gap_cbs;
+static _Atomic u64 gap_busy_ns, gap_idle_ns, gap_big_ns, gap_big_n, gap_cbs, gap_late_ns;
+static _Atomic u64 scratch_skips, scratch_saved;
 // Barriers the title asked for inside compute encoders: sent / left out (WINMAC_METAL_SERIAL_NO_BARRIER), and dispatches.
 static _Atomic u64 bar_sent, bar_skipped, disp_n;
 // Barriers the bridge sent of itself at a change of pipeline (WINMAC_METAL_SERIAL_COMPUTE=pipeline or direct).
@@ -279,11 +369,43 @@ static void say_memory(const char *when)
 
 // WINMAC_METAL_CPU_TIMES=1: time spent waiting for the residency lock and adding in make_resident, and committing the set in submit.
 static _Atomic u64 rs_ns[4], rs_n[4];
-static int rs_on(void)
+static int ct_on(void)
 {
-    static int on = -1;
-    if (on < 0) on = getenv("WINMAC_METAL_CPU_TIMES") != NULL;
+    static dispatch_once_t once;
+    static int on;
+    dispatch_once(&once, ^{ on = getenv("WINMAC_METAL_CPU_TIMES") != NULL; });
     return on;
+}
+
+// Include MetalFX, pre-upscale work, explicit drains and presentation in the
+// same queue timeline as the last buffer of each submission. Only the part
+// before the next commit is a candidate for earlier CPU submission.
+static void commit_timed(id<MTLCommandBuffer> cb)
+{
+    if (ct_on()) {
+        double commit = tl_now();
+        [cb addCompletedHandler:^(id<MTLCommandBuffer> done) {
+            if (done.status != MTLCommandBufferStatusCompleted) return;
+            double start = done.GPUStartTime, end = done.GPUEndTime;
+            if (!(start > 0 && end > start)) return;
+            os_unfair_lock_lock(&gap_lock);
+            double prev = gap_last_end;
+            if (end > prev) gap_last_end = end;
+            os_unfair_lock_unlock(&gap_lock);
+            double gap = start - prev;
+            if (end > prev) atomic_fetch_add(&gap_busy_ns, (u64)((end - fmax(start, prev)) * 1e9));
+            atomic_fetch_add(&gap_cbs, 1);
+            if (prev > 0 && gap > 0 && gap < 1.0) {
+                atomic_fetch_add(&gap_idle_ns, (u64)(gap * 1e9));
+                if (commit > prev) atomic_fetch_add(&gap_late_ns, (u64)((fmin(commit, start) - prev) * 1e9));
+                if (gap > 0.001) {
+                    atomic_fetch_add(&gap_big_ns, (u64)(gap * 1e9));
+                    atomic_fetch_add(&gap_big_n, 1);
+                }
+            }
+        }];
+    }
+    [cb commit];
 }
 // WINMAC_METAL_ASYNC_RESIDENCY=1: new allocations are committed to the residency set by a background thread about 2 ms after
 // they were added (several adds share one commit), so submit usually finds the set committed. A commit costs per added
@@ -448,7 +570,7 @@ static void *res_worker(void *arg)
             os_unfair_lock_lock(&residency_lock);
             drain_pending_residency();
             if (residency_dirty) {
-                u64 rc0 = rs_on() ? now_ns() : 0;
+                u64 rc0 = ct_on() ? now_ns() : 0;
                 u64 began = commit_begin();
                 [residency commit];
                 if (keep_ms() || detach_on()) keep_resident();
@@ -480,7 +602,7 @@ static void res_kick(void)
 }
 static void make_resident(id<MTLAllocation> allocation)
 {
-    u64 t0 = rs_on() ? now_ns() : 0;
+    u64 t0 = ct_on() ? now_ns() : 0;
     if (res_queue_on()) {
         os_unfair_lock_lock(&pend_lock);
         u64 t1 = t0 ? now_ns() : 0;
@@ -508,7 +630,8 @@ static void make_resident(id<MTLAllocation> allocation)
 
 // 0: the device, its queue, the completion event and the residency set,
 // made once. `completion` and `errors` are PE words this library writes.
-struct init_args { u64 abi, ok, completion, errors, gpu_ns, max_buffer, working_set, unified, max_samplers; char name[64]; char err[128]; };
+// `cache`: the folder for the shader cache (a POSIX path; empty: none unless the environment names one).
+struct init_args { u64 abi, ok, completion, errors, gpu_ns, max_buffer, working_set, unified, max_samplers; char name[64]; char err[128]; char cache[512]; };
 static NTSTATUS init(void *p)
 {
     struct init_args *a = p;
@@ -541,7 +664,8 @@ static NTSTATUS init(void *p)
                 if (!detach_on()) [queue addResidencySet:residency];
                 if (keep_ms() > 1) { pthread_t th; if (!pthread_create(&th, NULL, keep_worker, NULL)) pthread_detach(th); }
             }
-            init_cache();
+            a->cache[sizeof a->cache - 1] = 0;
+            init_cache(a->cache);
         }
         if (!device || !queue || !event || !fence || !residency) {
             SAY(a->err, "no Metal device, queue, event or residency set");
@@ -920,6 +1044,15 @@ static NTSTATUS make_layer(void *p)
             }
             macdrv->on_main_thread(^{
                 layer.pixelFormat = MTLPixelFormatBGRA8Unorm;
+                // The title writes sRGB-encoded colour. A layer with no colour space (the default, and Wine's
+                // view sets none) is not colour matched, so a wide-gamut (Display P3) screen shows it
+                // over-saturated. `WINMAC_METAL_COLORSPACE=0` leaves the layer unmatched, as before.
+                const char *cs = getenv("WINMAC_METAL_COLORSPACE");
+                if (!(cs && strcmp(cs, "0") == 0)) {
+                    CGColorSpaceRef srgb = CGColorSpaceCreateWithName(kCGColorSpaceSRGB);
+                    layer.colorspace = srgb;
+                    CGColorSpaceRelease(srgb);
+                }
                 // `WINMAC_METAL_DISPLAY_SYNC=0` presents without waiting for the display's refresh,
                 // lifting the cap at the display rate (tearing possible). Default: on, as before.
                 const char *ds = getenv("WINMAC_METAL_DISPLAY_SYNC");
@@ -952,6 +1085,7 @@ struct fps_hud_uniform {
     float bar_frac, bar_w;
     uint8_t chars[128];
 };
+static id<MTLRenderPipelineState> fg_guard_pipeline;
 static NSString *const PRESENT_SOURCE = @
     "#include <metal_stdlib>\n"
     "using namespace metal;\n"
@@ -968,6 +1102,24 @@ static NSString *const PRESENT_SOURCE = @
     "fragment float4 present_linear_fragment(V v [[stage_in]], texture2d<float> plane [[texture(0)]]) {\n"
     "    constexpr sampler s(filter::linear, address::clamp_to_edge);\n"
     "    return float4(plane.sample(s, v.uv).rgb, 1);\n"
+    "}\n"
+    "fragment float4 fg_guard_fragment(V v [[stage_in]], texture2d<float> mid [[texture(0)]],\n"
+    "    texture2d<float> prev [[texture(1)]], texture2d<float> curr [[texture(2)]],\n"
+    "    constant uint &linear [[buffer(0)]]) {\n"
+    "    constexpr sampler bilinear(filter::linear, address::clamp_to_edge);\n"
+    "    constexpr sampler point(filter::nearest, address::clamp_to_edge);\n"
+    "    float3 m = linear ? mid.sample(bilinear, v.uv).rgb : mid.sample(point, v.uv).rgb;\n"
+    "    float3 a = linear ? prev.sample(bilinear, v.uv).rgb : prev.sample(point, v.uv).rgb;\n"
+    "    float3 b = linear ? curr.sample(bilinear, v.uv).rgb : curr.sample(point, v.uv).rgb;\n"
+    "    float3 center = (a + b) * 0.5f;\n"
+    "    float3 luma = float3(0.2126f, 0.7152f, 0.0722f);\n"
+    "    float change = dot(abs(a - b), luma);\n"
+    "    float error = dot(m - center, luma);\n"
+    "    float agree = 1.0f - smoothstep(0.065f, 0.21f, change);\n"
+    "    float reject = smoothstep(0.008f, 0.038f, abs(error) - 0.6f * change);\n"
+    "    // A bright marking can cross this pixel entirely between real frames.\n"
+    "    float highlight = smoothstep(0.81f, 0.94f, dot(m, luma)) * smoothstep(0.02f, 0.08f, error);\n"
+    "    return float4(mix(m, center, agree * reject * (1.0f - highlight)), 1);\n"
     "}\n"
     "fragment float4 overlay_fragment(V v [[stage_in]], texture2d<float> plane [[texture(0)]]) {\n"
     "    uint2 size = uint2(plane.get_width(), plane.get_height());\n"
@@ -1389,6 +1541,15 @@ static id<MTLRenderPipelineState> make_present_pipeline(void)
     present_pipeline = [device newRenderPipelineStateWithDescriptor:d error:&e];
     d.fragmentFunction = [library newFunctionWithName:@"present_linear_fragment"];
     present_linear_pipeline = [device newRenderPipelineStateWithDescriptor:d error:&e];
+    // Reject inconsistent intermediate colors in the existing presentation
+    // pass, before drawing the HUD. Only the guard reads both rendered frames.
+    const char *guard = getenv("WINMAC_METALFX_FG_GUARD");
+    if (guard && !strcmp(guard, "1")) {
+        d.fragmentFunction = [library newFunctionWithName:@"fg_guard_fragment"];
+        fg_guard_pipeline = [device newRenderPipelineStateWithDescriptor:d error:&e];
+        fprintf(stderr, "winmac_metal: FG color guard %s\n",
+                fg_guard_pipeline ? "enabled" : (e.localizedDescription.UTF8String ?: "unavailable"));
+    }
     // The overlay plane over it: lerp by the overlay's alpha (composite.rs).
     d.fragmentFunction = [library newFunctionWithName:@"overlay_fragment"];
     d.colorAttachments[0].blendingEnabled = YES;
@@ -1588,9 +1749,8 @@ static int fg_clean(void)
 // Combined single-pass compute pipeline for MetalFX Frame Interpolation:
 // converts/copies active-rect depth into R32Float, inpaints non-finite and
 // out-of-screen sentinel motion vectors (e.g. -10000.0) from the closest-depth
-// valid neighbor (7x7) instead of zeroing moving objects, and applies 3x3
-// closest-depth velocity dilation so moving silhouettes and light coronas keep
-// foreground motion vectors without corrupting depth.
+// valid neighbor (7x7). Mode 2 preserves all valid motion. Mode 1 also
+// dilates foreground motion over a 3x3 neighborhood.
 static id<MTLComputePipelineState> mfx_fg_snap_pipeline(int depth_is_r32f)
 {
     int idx = depth_is_r32f ? 1 : 0;
@@ -1608,23 +1768,11 @@ static id<MTLComputePipelineState> mfx_fg_snap_pipeline(int depth_is_r32f)
         @"static inline bool depth_is_closer(float cand, float cur, uint depth_rev) {\n"
         @"    return depth_rev != 0u ? (cand > cur) : (cand < cur);\n"
         @"}\n"
-        @"kernel void fg_snap_depth_mv(\n"
-        @"    depth2d<float, access::read> src_d [[texture(0)]],\n"
-        @"    texture2d<float, access::read> src_m [[texture(1)]],\n"
-        @"    texture2d<float, access::write> dst_d [[texture(2)]],\n"
-        @"    texture2d<float, access::write> dst_m [[texture(3)]],\n"
-        @"    constant FgSnapArgs &a [[buffer(0)]],\n"
-        @"    uint2 gid [[thread_position_in_grid]])\n"
-        @"{\n"
-        @"    if (gid.x >= a.w || gid.y >= a.h) return;\n"
-        @"    float d0 = src_d.read(gid);\n"
-        @"    float d_clean = isfinite(d0) ? d0 : (a.depth_rev != 0u ? 0.0f : 1.0f);\n"
-        @"    dst_d.write(float4(d_clean, 0.0f, 0.0f, 1.0f), gid);\n"
-        @"    float4 m0 = src_m.read(gid);\n"
-        @"    if (a.clean == 0u) { dst_m.write(m0, gid); return; }\n"
-        @"    bool bad = mv_is_bad(m0, a);\n"
-        @"    float4 best_m = bad ? float4(0.0f) : m0;\n"
-        @"    float best_d = bad ? (a.depth_rev != 0u ? -1.0f : 2.0f) : d_clean;\n"
+        @"static inline float read_depth(depth2d<float, access::read> d, uint2 p) { return d.read(p); }\n"
+        @"static inline float read_depth(texture2d<float, access::read> d, uint2 p) { return d.read(p).r; }\n"
+        @"template<bool motion_first, typename Depth>\n"
+        @"static inline float4 repair(Depth src_d, texture2d<float, access::read> src_m,\n"
+        @"                           constant FgSnapArgs &a, uint2 gid, bool bad, float best_d, float4 best_m) {\n"
         @"    int rad = bad ? 3 : 1;\n"
         @"    int x0 = max(0, int(gid.x) - rad);\n"
         @"    int x1 = min(int(a.w) - 1, int(gid.x) + rad);\n"
@@ -1633,17 +1781,54 @@ static id<MTLComputePipelineState> mfx_fg_snap_pipeline(int depth_is_r32f)
         @"    for (int ny = y0; ny <= y1; ny++) {\n"
         @"        for (int nx = x0; nx <= x1; nx++) {\n"
         @"            uint2 np = uint2(uint(nx), uint(ny));\n"
-        @"            float4 nm = src_m.read(np);\n"
-        @"            if (mv_is_bad(nm, a)) continue;\n"
-        @"            float nd = src_d.read(np);\n"
-        @"            if (!isfinite(nd)) continue;\n"
-        @"            if (depth_is_closer(nd, best_d, a.depth_rev)) {\n"
-        @"                best_d = nd;\n"
-        @"                best_m = nm;\n"
+        @"            float4 nm;\n"
+        @"            if (motion_first) {\n"
+        @"                nm = src_m.read(np);\n"
+        @"                if (mv_is_bad(nm, a)) continue;\n"
         @"            }\n"
+        @"            float nd = read_depth(src_d, np);\n"
+        @"            if (!isfinite(nd) || !depth_is_closer(nd, best_d, a.depth_rev)) continue;\n"
+        @"            if (!motion_first) {\n"
+        @"                nm = src_m.read(np);\n"
+        @"                if (mv_is_bad(nm, a)) continue;\n"
+        @"            }\n"
+        @"            best_d = nd;\n"
+        @"            best_m = nm;\n"
         @"        }\n"
         @"    }\n"
+        @"    return best_m;\n"
+        @"}\n"
+        @"template<typename Depth>\n"
+        @"static inline void snapshot(Depth src_d, texture2d<float, access::read> src_m,\n"
+        @"                            texture2d<float, access::write> dst_d, texture2d<float, access::write> dst_m,\n"
+        @"                            constant FgSnapArgs &a, uint2 gid) {\n"
+        @"    if (gid.x >= a.w || gid.y >= a.h) return;\n"
+        @"    float d0 = read_depth(src_d, gid);\n"
+        @"    float d_clean = isfinite(d0) ? d0 : (a.depth_rev != 0u ? 0.0f : 1.0f);\n"
+        @"    dst_d.write(float4(d_clean, 0.0f, 0.0f, 1.0f), gid);\n"
+        @"    float4 m0 = src_m.read(gid);\n"
+        @"    if (a.clean == 0u) { dst_m.write(m0, gid); return; }\n"
+        @"    bool bad = mv_is_bad(m0, a);\n"
+        // Vote before valid lanes return. In a solid patch of invalid motion,
+        // reject sentinels before fetching depth. Else skip motion reads for
+        // neighbors that cannot win. Both paths keep the same tie order.
+        @"    bool motion_first = simd_all(bad);\n"
+        @"    if (a.clean == 2u && !bad) { dst_m.write(m0, gid); return; }\n"
+        @"    float4 best_m = bad ? float4(0.0f) : m0;\n"
+        @"    float best_d = bad ? (a.depth_rev != 0u ? -1.0f : 2.0f) : d_clean;\n"
+        @"    if (motion_first) best_m = repair<true>(src_d, src_m, a, gid, bad, best_d, best_m);\n"
+        @"    else best_m = repair<false>(src_d, src_m, a, gid, bad, best_d, best_m);\n"
         @"    dst_m.write(best_m, gid);\n"
+        @"}\n"
+        @"kernel void fg_snap_depth_mv(\n"
+        @"    depth2d<float, access::read> src_d [[texture(0)]],\n"
+        @"    texture2d<float, access::read> src_m [[texture(1)]],\n"
+        @"    texture2d<float, access::write> dst_d [[texture(2)]],\n"
+        @"    texture2d<float, access::write> dst_m [[texture(3)]],\n"
+        @"    constant FgSnapArgs &a [[buffer(0)]],\n"
+        @"    uint2 gid [[thread_position_in_grid]])\n"
+        @"{\n"
+        @"    snapshot(src_d, src_m, dst_d, dst_m, a, gid);\n"
         @"}\n"
         @"kernel void fg_snap_r32f_mv(\n"
         @"    texture2d<float, access::read> src_d [[texture(0)]],\n"
@@ -1653,34 +1838,7 @@ static id<MTLComputePipelineState> mfx_fg_snap_pipeline(int depth_is_r32f)
         @"    constant FgSnapArgs &a [[buffer(0)]],\n"
         @"    uint2 gid [[thread_position_in_grid]])\n"
         @"{\n"
-        @"    if (gid.x >= a.w || gid.y >= a.h) return;\n"
-        @"    float d0 = src_d.read(gid).r;\n"
-        @"    float d_clean = isfinite(d0) ? d0 : (a.depth_rev != 0u ? 0.0f : 1.0f);\n"
-        @"    dst_d.write(float4(d_clean, 0.0f, 0.0f, 1.0f), gid);\n"
-        @"    float4 m0 = src_m.read(gid);\n"
-        @"    if (a.clean == 0u) { dst_m.write(m0, gid); return; }\n"
-        @"    bool bad = mv_is_bad(m0, a);\n"
-        @"    float4 best_m = bad ? float4(0.0f) : m0;\n"
-        @"    float best_d = bad ? (a.depth_rev != 0u ? -1.0f : 2.0f) : d_clean;\n"
-        @"    int rad = bad ? 3 : 1;\n"
-        @"    int x0 = max(0, int(gid.x) - rad);\n"
-        @"    int x1 = min(int(a.w) - 1, int(gid.x) + rad);\n"
-        @"    int y0 = max(0, int(gid.y) - rad);\n"
-        @"    int y1 = min(int(a.h) - 1, int(gid.y) + rad);\n"
-        @"    for (int ny = y0; ny <= y1; ny++) {\n"
-        @"        for (int nx = x0; nx <= x1; nx++) {\n"
-        @"            uint2 np = uint2(uint(nx), uint(ny));\n"
-        @"            float4 nm = src_m.read(np);\n"
-        @"            if (mv_is_bad(nm, a)) continue;\n"
-        @"            float nd = src_d.read(np).r;\n"
-        @"            if (!isfinite(nd)) continue;\n"
-        @"            if (depth_is_closer(nd, best_d, a.depth_rev)) {\n"
-        @"                best_d = nd;\n"
-        @"                best_m = nm;\n"
-        @"            }\n"
-        @"        }\n"
-        @"    }\n"
-        @"    dst_m.write(best_m, gid);\n"
+        @"    snapshot(src_d, src_m, dst_d, dst_m, a, gid);\n"
         @"}\n";
     NSError *err = nil;
     id<MTLLibrary> lib = [device newLibraryWithSource:src options:nil error:&err];
@@ -2161,6 +2319,7 @@ static void set_picture_viewport(id<MTLRenderCommandEncoder> encoder, MTLViewpor
 
 // `pipes_left` and `pipes_done`: the PE side's pipeline queue, for the counter's shader rows.
 struct present_args { u64 frame, refit, texture, overlay, ok, width, height, cpu_ns, waited_ns, pipes_left, pipes_done; };
+static void mfx_prewarm(void);
 static NTSTATUS present(void *p)
 {
     if (tl_on()) { os_unfair_lock_lock(&tl_lock); double nowt = tl_now();
@@ -2171,6 +2330,8 @@ static NTSTATUS present(void *p)
     atomic_store_explicit(&hud_pipes_done, a->pipes_done, memory_order_relaxed);
     @autoreleasepool {
         if (!layer) return 0;
+        static dispatch_once_t prewarm_once;
+        dispatch_once(&prewarm_once, ^{ mfx_prewarm(); });
         u64 start = now_ns();
         if (a->refit) fit_layer();
         u64 asked = now_ns();
@@ -2324,7 +2485,8 @@ static NTSTATUS present(void *p)
                                 fg.farPlane = far_p;
                                 fg.fieldOfView = fov_d;
                                 fg.aspectRatio = (float)out_w / (float)out_h;
-                                fg.shouldResetHistory = (fg_need_reset || fg_snap_reset) ? YES : NO;
+                                BOOL reset_fg = fg_need_reset || fg_snap_reset;
+                                fg.shouldResetHistory = reset_fg;
                                 fg.depthReversed = fg_snap_depth_rev ? YES : NO;
                                 fg.fence = fence;
                                 [fg encodeToCommandBuffer:cb_interp];
@@ -2353,11 +2515,34 @@ static NTSTATUS present(void *p)
                                 ipass.colorAttachments[0].loadAction = fit ? MTLLoadActionClear : MTLLoadActionDontCare;
                                 if (fit) ipass.colorAttachments[0].clearColor = MTLClearColorMake(0, 0, 0, 1);
                                 MTLViewport iviewport = picture_viewport(itarget.width, itarget.height, fit);
+                                // The made frame goes through the spatial scaler as the real one does below
+                                // (WINMAC_METAL_PRESENT_FILTER=metalfx). Drawn nearest, every other frame was
+                                // scaled another way than the real ones.
+                                id<MTLTexture> iscaled = filter == 2
+                                    ? fx_prepare(out_c, itarget.pixelFormat, iviewport.width, iviewport.height) : nil;
+                                if (iscaled) {
+                                    id<MTLBlitCommandEncoder> iblit = [cb_interp blitCommandEncoder];
+                                    [iblit waitForFence:fence];
+                                    [iblit copyFromTexture:out_c toTexture:fx_in];
+                                    [iblit endEncoding];
+                                    fx_scaler.colorTexture = fx_in;
+                                    fx_scaler.outputTexture = fx_out;
+                                    fx_scaler.inputContentWidth = fx_iw; fx_scaler.inputContentHeight = fx_ih;
+                                    [fx_scaler encodeToCommandBuffer:cb_interp];
+                                }
                                 id<MTLRenderCommandEncoder> ienc = [cb_interp renderCommandEncoderWithDescriptor:ipass];
                                 if (fit) set_picture_viewport(ienc, iviewport);
                                 [ienc waitForFence:fence beforeStages:MTLRenderStageFragment];
-                                [ienc setRenderPipelineState:(filter == 1 && present_linear_pipeline) ? present_linear_pipeline : pipeline];
-                                [ienc setFragmentTexture:out_c atIndex:0];
+                                if (fg_guard_pipeline && !reset_fg) {
+                                    uint32_t linear = filter == 1;
+                                    [ienc setRenderPipelineState:fg_guard_pipeline];
+                                    [ienc setFragmentTexture:fg_prev_color atIndex:1];
+                                    [ienc setFragmentTexture:cur_c atIndex:2];
+                                    [ienc setFragmentBytes:&linear length:sizeof(linear) atIndex:0];
+                                } else {
+                                    [ienc setRenderPipelineState:(filter == 1 && present_linear_pipeline) ? present_linear_pipeline : pipeline];
+                                }
+                                [ienc setFragmentTexture:iscaled ?: out_c atIndex:0];
                                 [ienc drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
                                 if (a->overlay && overlay_pipeline) {
                                     [ienc setRenderPipelineState:overlay_pipeline];
@@ -2391,7 +2576,7 @@ static NTSTATUS present(void *p)
                                     }
                                 }];
                                 [cb_interp presentDrawable:drawable_interp];
-                                [cb_interp commit];
+                                commit_timed(cb_interp);
                                 fg_note_shown();
 
                                 // Swap fg_prev_color <-> fg_curr_color for O(1) history handoff
@@ -2497,7 +2682,7 @@ static NTSTATUS present(void *p)
         // With a frame made in between, the real one follows it by half a frame's time.
         if (fg_paced_real) [commands presentDrawable:drawable afterMinimumDuration:fg_pace_dt];
         else [commands presentDrawable:drawable];
-        [commands commit];
+        commit_timed(commands);
         if (lv_frame) cap_present(lv_next - 1);
         pthread_mutex_unlock(&submit_lock);
         a->width = target.width;
@@ -2564,8 +2749,7 @@ static NTSTATUS wrap(void *p)
     struct wrap_args *a = p;
     int deferred = a->ok == 2;
     a->ok = 0;
-    static int split_on = -1;
-    if (split_on < 0) split_on = getenv("WINMAC_METAL_CPU_TIMES") != NULL;
+    const int split_on = ct_on();
     u64 wt0 = split_on ? now_ns() : 0, wt1 = 0, wt2 = 0;
     @autoreleasepool {
         lift_readonly(a->va, a->len);
@@ -2729,6 +2913,28 @@ static struct {
     void (*ShaderDetection)(IRCompiler *, bool);
 } ir;
 static pthread_mutex_t converter_lock = PTHREAD_MUTEX_INITIALIZER;
+// mac: one conversion at a time. D3DMetal's converter (GPTK 4.0 beta 4) gave
+// damaged libraries when several workers converted at once: on an M5 Pro under
+// macOS 27.2, a start that handed ~3000 early pipelines to the workers had
+// ~1150 refused ("Failed to materializeAll", "unlowered function call to
+// air.sample_.v4f32") and drew a black screen; one at a time, none was refused.
+// WINMAC_MSC_SERIAL=0 lets conversions overlap again.
+static pthread_mutex_t convert_lock = PTHREAD_MUTEX_INITIALIZER;
+static int convert_serial(void)
+{
+    static int on = -1;
+    if (on < 0) { const char *e = getenv("WINMAC_MSC_SERIAL"); on = !(e && strcmp(e, "0") == 0); }
+    return on;
+}
+static void convert_enter(void) { if (convert_serial()) pthread_mutex_lock(&convert_lock); }
+static void convert_leave(void) { if (convert_serial()) pthread_mutex_unlock(&convert_lock); }
+// An early start (bit 32 of a pipeline's `kind`) takes its programs from the
+// IR cache only: a program not there is not converted, and the pipeline comes
+// back with `ok` 2, to be made when a draw asks for it. Otherwise a start with
+// a cold IR cache and a long early list queues thousands of conversions, one
+// at a time, ahead of the programs its first frames draw with.
+#define ONLY_CACHED (1ull << 32)
+static _Thread_local int only_cached, not_cached;
 
 static int load_converter(char *err, size_t errlen)
 {
@@ -2933,14 +3139,21 @@ static id<MTLFunction> convert_as(u64 dxil, u64 len, int mode, long *vertex_outp
     }
 
     // 3. Cache miss: run Apple's DXIL-to-Metal-IR converter.
+    if (!library && only_cached) {
+        not_cached = 1;
+        snprintf(err, errlen, "not in the IR cache");
+        return nil;
+    }
     if (!library) {
         if (!load_converter(err, errlen)) return nil;
+        convert_enter();
         IRCompiler *compiler = ir.CompilerCreate();
         configure(compiler);
         if (dual) {
             if (!ir.DualSource) {
                 snprintf(err, errlen, "this converter has no dual-source blending");
                 ir.CompilerDestroy(compiler);
+                convert_leave();
                 return nil;
             }
             // IRDualSourceBlendingConfigurationForceEnabled.
@@ -2950,6 +3163,7 @@ static id<MTLFunction> convert_as(u64 dxil, u64 len, int mode, long *vertex_outp
             if (!ir.EnableEmulation || !ir.HasGeometryShader || !ir.InputTopology) {
                 snprintf(err, errlen, "this converter has no geometry emulation");
                 ir.CompilerDestroy(compiler);
+                convert_leave();
                 return nil;
             }
             ir.EnableEmulation(compiler, true);
@@ -2972,6 +3186,7 @@ static id<MTLFunction> convert_as(u64 dxil, u64 len, int mode, long *vertex_outp
             if (e) ir.ErrorDestroy(e);
             if (in) ir.ObjectDestroy(in);
             ir.CompilerDestroy(compiler);
+            convert_leave();
             return nil;
         }
         int stage = ir.ObjectStage(out);
@@ -2997,6 +3212,7 @@ static id<MTLFunction> convert_as(u64 dxil, u64 len, int mode, long *vertex_outp
         ir.ObjectDestroy(out);
         ir.ObjectDestroy(in);
         ir.CompilerDestroy(compiler);
+        convert_leave();
         if (!bytes) {
             snprintf(err, errlen, "no metallib for stage %d", stage);
             return nil;
@@ -3132,7 +3348,7 @@ static int use_binary_archive(void)
 {
     static int on = -1;
     if (on < 0) on = !getenv("MTL_SHADER_VALIDATION");
-    return on && binary_archive != nil;
+    return on && archive_batch != nil;
 }
 
 // WINMAC_METAL_CONCURRENT_PIPES=<fnv,fnv,...> (the FNV-1a hashes `WINMAC_METAL_GPU_TIMES=1` logs for each
@@ -3162,6 +3378,9 @@ static void conc_drop(u64 handle)
 static NTSTATUS make_pipeline(void *p)
 {
     struct pipeline_args *a = p;
+    only_cached = (a->kind & ONLY_CACHED) != 0;
+    not_cached = 0;
+    a->kind &= ~ONLY_CACHED;
     if (a->kind != 0) {
         SAY(a->err, "pipeline kind %llu: use the graphics entry", a->kind);
         return 0;
@@ -3171,7 +3390,10 @@ static NTSTATUS make_pipeline(void *p)
         NSString *json = nil;
         id<MTLFunction> function = convert(a->dxil, a->len, a->err, sizeof(a->err), &json);
         a->convert_us = (now_ns() - t) / 1000;
-        if (!function) return 0;
+        if (!function) {
+            a->ok = not_cached ? 2 : 0;
+            return 0;
+        }
         three(json, "tg_size", &a->threads_x);
         t = now_ns();
         NSError *error = nil;
@@ -3179,8 +3401,8 @@ static NTSTATUS make_pipeline(void *p)
         if (use_binary_archive()) {
             MTLComputePipelineDescriptor *cd = [MTLComputePipelineDescriptor new];
             cd.computeFunction = function;
-            cd.binaryArchives = @[binary_archive];
-            pthread_rwlock_rdlock(&archive_lock);
+                        pthread_rwlock_rdlock(&archive_lock);
+            cd.binaryArchives = archive_lookup;
             pipeline = [device newComputePipelineStateWithDescriptor:cd options:MTLPipelineOptionFailOnBinaryArchiveMiss reflection:nil error:nil];
             pthread_rwlock_unlock(&archive_lock);
             if (!pipeline) {
@@ -3189,7 +3411,7 @@ static NTSTATUS make_pipeline(void *p)
                 RETRY_COMPILE("compute", pipeline = [device newComputePipelineStateWithDescriptor:cd options:MTLPipelineOptionNone reflection:nil error:&error]);
                 if (pipeline) {
                     pthread_rwlock_wrlock(&archive_lock);
-                    [binary_archive addComputePipelineFunctionsWithDescriptor:cd error:nil];
+                    if ([archive_batch addComputePipelineFunctionsWithDescriptor:cd error:nil]) archive_batch_count++;
                     pthread_rwlock_unlock(&archive_lock);
                     mark_archive_dirty();
                 }
@@ -3251,6 +3473,9 @@ struct graphics_args {
 static NTSTATUS make_graphics(void *p)
 {
     struct graphics_args *a = p;
+    only_cached = (a->kind & ONLY_CACHED) != 0;
+    not_cached = 0;
+    a->kind &= ~ONLY_CACHED;
     @autoreleasepool {
         u64 t = now_ns();
         NSString *json = nil;
@@ -3273,7 +3498,10 @@ static NTSTATUS make_graphics(void *p)
         id<MTLFunction> fragment = first && (a->kind != 3 || geometry) && a->fragment
             ? convert_as(a->fragment, a->fragment_len, PLAIN, NULL, dual, a->err, sizeof(a->err), NULL) : nil;
         a->convert_us = (now_ns() - t) / 1000;
-        if (!first || (a->kind == 3 && !geometry) || (a->fragment && !fragment)) return 0;
+        if (!first || (a->kind == 3 && !geometry) || (a->fragment && !fragment)) {
+            a->ok = not_cached ? 2 : 0;
+            return 0;
+        }
             t = now_ns();
             NSError *error = nil;
             id<MTLRenderPipelineState> pipeline = nil;
@@ -3334,8 +3562,8 @@ static NTSTATUS make_graphics(void *p)
                     d.vertexDescriptor = v;
                 }
                 if (use_binary_archive()) {
-                    d.binaryArchives = @[binary_archive];
-                    pthread_rwlock_rdlock(&archive_lock);
+                                        pthread_rwlock_rdlock(&archive_lock);
+                    d.binaryArchives = archive_lookup;
                     pipeline = [device newRenderPipelineStateWithDescriptor:d options:MTLPipelineOptionFailOnBinaryArchiveMiss reflection:nil error:nil];
                     pthread_rwlock_unlock(&archive_lock);
                     if (!pipeline) {
@@ -3344,7 +3572,7 @@ static NTSTATUS make_graphics(void *p)
                         RETRY_COMPILE("render", pipeline = [device newRenderPipelineStateWithDescriptor:d error:&error]);
                         if (pipeline) {
                             pthread_rwlock_wrlock(&archive_lock);
-                            [binary_archive addRenderPipelineFunctionsWithDescriptor:d error:nil];
+                            if ([archive_batch addRenderPipelineFunctionsWithDescriptor:d error:nil]) archive_batch_count++;
                             pthread_rwlock_unlock(&archive_lock);
                             mark_archive_dirty();
                         }
@@ -3366,8 +3594,8 @@ static NTSTATUS make_graphics(void *p)
                 u64 threads = a->threads[0] * (a->threads[1] ? a->threads[1] : 1) * (a->threads[2] ? a->threads[2] : 1);
                 if (threads) d.maxTotalThreadsPerMeshThreadgroup = threads;
                 if (use_binary_archive()) {
-                    d.binaryArchives = @[binary_archive];
-                    pthread_rwlock_rdlock(&archive_lock);
+                                        pthread_rwlock_rdlock(&archive_lock);
+                    d.binaryArchives = archive_lookup;
                     pipeline = [device newRenderPipelineStateWithMeshDescriptor:d options:MTLPipelineOptionFailOnBinaryArchiveMiss reflection:nil error:nil];
                     pthread_rwlock_unlock(&archive_lock);
                     if (!pipeline) {
@@ -3376,7 +3604,7 @@ static NTSTATUS make_graphics(void *p)
                         RETRY_COMPILE("mesh", pipeline = [device newRenderPipelineStateWithMeshDescriptor:d options:MTLPipelineOptionNone reflection:nil error:&error]);
                         if (pipeline) {
                             pthread_rwlock_wrlock(&archive_lock);
-                            [binary_archive addMeshRenderPipelineFunctionsWithDescriptor:d error:nil];
+                            if ([archive_batch addMeshRenderPipelineFunctionsWithDescriptor:d error:nil]) archive_batch_count++;
                             pthread_rwlock_unlock(&archive_lock);
                             mark_archive_dirty();
                         }
@@ -3402,8 +3630,8 @@ static NTSTATUS make_graphics(void *p)
                 d.rasterSampleCount = a->samples ? a->samples : 1;
                 d.alphaToCoverageEnabled = a->alpha_to_coverage != 0;
                 if (use_binary_archive()) {
-                    d.binaryArchives = @[binary_archive];
-                    pthread_rwlock_rdlock(&archive_lock);
+                                        pthread_rwlock_rdlock(&archive_lock);
+                    d.binaryArchives = archive_lookup;
                     pipeline = [device newRenderPipelineStateWithMeshDescriptor:d options:MTLPipelineOptionFailOnBinaryArchiveMiss reflection:nil error:nil];
                     pthread_rwlock_unlock(&archive_lock);
                     if (!pipeline) {
@@ -3412,7 +3640,7 @@ static NTSTATUS make_graphics(void *p)
                         RETRY_COMPILE("mesh", pipeline = [device newRenderPipelineStateWithMeshDescriptor:d options:MTLPipelineOptionNone reflection:nil error:&error]);
                         if (pipeline) {
                             pthread_rwlock_wrlock(&archive_lock);
-                            [binary_archive addMeshRenderPipelineFunctionsWithDescriptor:d error:nil];
+                            if ([archive_batch addMeshRenderPipelineFunctionsWithDescriptor:d error:nil]) archive_batch_count++;
                             pthread_rwlock_unlock(&archive_lock);
                             mark_archive_dirty();
                         }
@@ -3544,6 +3772,8 @@ enum {
                          // in the copy, its vertices, the buffer unmapped title memory resolves to (0: none), then the
                          // geometry's 13 words as the build has them (rt_bottom): its triangles' positions into the copy
     K_DRAIN = 42,    // WINMAC_DRAIN_BEFORE: commit the command buffer here; 1: and wait until the GPU has run it
+    K_RESOLVE = 43,  // ResolveSubresource: multisample texture, slice, level, single-sample texture, slice, level
+    K_CLEAR_RECT = 44, // target, first slice, level, slices, type (0 float, 1 unsigned, 2 signed), x|y, w|h, v0|v1, v2|v3
  // slot, src_buf, src_off, stride, max_rects, elems_len, elems...
 };
 
@@ -3914,6 +4144,78 @@ static int mfx_temporal_allowed(void)
     return v;
 }
 
+static MTLFXTemporalScalerDescriptor *mfx_descriptor(struct mfx_temporal_key key)
+{
+    MTLFXTemporalScalerDescriptor *desc = [MTLFXTemporalScalerDescriptor new];
+    desc.colorTextureFormat = key.color_fmt;
+    desc.depthTextureFormat = key.depth_fmt;
+    desc.motionTextureFormat = key.motion_fmt;
+    desc.outputTextureFormat = MTLPixelFormatRGBA16Float;
+    desc.inputWidth = key.in_w;
+    desc.inputHeight = key.in_h;
+    desc.outputWidth = key.out_w;
+    desc.outputHeight = key.out_h;
+    desc.autoExposureEnabled = (key.cfg_flags & 1) != 0;
+    desc.requiresSynchronousInitialization = YES;
+    return desc;
+}
+
+static int mfx_hint(const char *hint, struct mfx_temporal_key *key)
+{
+    unsigned width, height, out_width, out_height;
+    char extra;
+    if (!hint || hint[strspn(hint, "0123456789x,")] ||
+        sscanf(hint, "%4ux%4u,%4ux%4u%c", &width, &height, &out_width, &out_height, &extra) != 4 ||
+        !width || !height || width > out_width || height > out_height ||
+        out_width > 4096 || out_height > 4096) return 0;
+    *key = (struct mfx_temporal_key){
+        .color_fmt = MTLPixelFormatRGBA16Float, .depth_fmt = MTLPixelFormatDepth32Float_Stencil8,
+        .motion_fmt = MTLPixelFormatRG16Float, .in_w = width, .in_h = height,
+        .out_w = out_width, .out_h = out_height
+    };
+    return 1;
+}
+
+static pthread_mutex_t prewarm_lock = PTHREAD_MUTEX_INITIALIZER;
+static id<MTLFXTemporalScaler> prewarmed;
+static struct mfx_temporal_key prewarm_key;
+static id<MTLDevice> prewarm_device;
+static int prewarm_consumed;
+
+static void mfx_prewarm(void)
+{
+    struct mfx_temporal_key key;
+    const char *mode = getenv("WINMAC_FIDELITYFX_METALFX");
+    if (!mfx_hint(getenv("WINMAC_METALFX_PREWARM"), &key) || !mode || strcmp(mode, "temporal") ||
+        !mfx_temporal_allowed() || ![MTLFXTemporalScalerDescriptor supportsDevice:device]) return;
+    id<MTLDevice> selected = device;
+    dispatch_async(dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
+        @autoreleasepool {
+            id<MTLFXTemporalScaler> ready = [mfx_descriptor(key) newTemporalScalerWithDevice:selected];
+            pthread_mutex_lock(&prewarm_lock);
+            if (ready && !prewarm_consumed) {
+                prewarmed = ready;
+                prewarm_key = key;
+                prewarm_device = selected;
+            }
+            pthread_mutex_unlock(&prewarm_lock);
+        }
+    });
+}
+
+static id<MTLFXTemporalScaler> mfx_take_prewarmed(struct mfx_temporal_key want)
+{
+    pthread_mutex_lock(&prewarm_lock);
+    prewarm_consumed = 1;
+    id<MTLFXTemporalScaler> ready = prewarmed;
+    int match = ready && prewarm_device == device && !memcmp(&prewarm_key, &want, sizeof(want));
+    prewarmed = nil;
+    prewarm_device = nil;
+    pthread_mutex_unlock(&prewarm_lock);
+    if (match) fprintf(stderr, "winmac_metal: reusing prewarmed MetalFX temporal scaler\n");
+    return match ? ready : nil;
+}
+
 static id<MTLTexture> ensure_mfx_out(NSUInteger w, NSUInteger h, MTLTextureUsage req_usage, NSMutableArray *cb_retain)
 {
     MTLTextureUsage need = req_usage | MTLTextureUsageShaderRead;
@@ -3996,6 +4298,60 @@ static id<MTLComputePipelineState> clear_uav_pipeline(u64 mode)
         }
     });
     return mode < 11 ? made[mode] : nil;
+}
+
+// K_CLEAR_RECT: ClearRenderTargetView of a rectangle of a target no compute clear can write (made without
+// shader write, or of a format shaders cannot write, sRGB among them). One triangle over the scissor
+// rectangle writes the colour: as floats, or as the integers the caller converted them to.
+static const char *CLEAR_RECT_SOURCE =
+    "#include <metal_stdlib>\n"
+    "using namespace metal;\n"
+    "struct ClearRectOut { float4 position [[position]]; };\n"
+    "vertex ClearRectOut clear_rect_v(uint i [[vertex_id]]) {\n"
+    "    ClearRectOut o;\n"
+    "    o.position = float4(float((i << 1) & 2u) * 2.0 - 1.0, float(i & 2u) * 2.0 - 1.0, 0.0, 1.0);\n"
+    "    return o;\n"
+    "}\n"
+    "fragment float4 clear_rect_f(constant float4 &c [[buffer(0)]]) { return c; }\n"
+    "fragment uint4 clear_rect_u(constant uint4 &c [[buffer(0)]]) { return c; }\n"
+    "fragment int4 clear_rect_i(constant int4 &c [[buffer(0)]]) { return c; }\n";
+
+// The pipeline that clears a rectangle of a target of `format` with `samples` samples; nil (said once for
+// each) where Metal makes none. Kept for the run: a title clears rectangles of few kinds of target.
+static id<MTLRenderPipelineState> clear_rect_pipeline(MTLPixelFormat format, NSUInteger samples, u64 type)
+{
+    enum { CAP = 32 };
+    static struct { MTLPixelFormat format; NSUInteger samples; u64 type; __strong id<MTLRenderPipelineState> state; } made[CAP];
+    static int used;
+    static id<MTLLibrary> library;
+    static os_unfair_lock lock = OS_UNFAIR_LOCK_INIT;
+    if (type > 2) return nil;
+    id<MTLRenderPipelineState> state = nil;
+    os_unfair_lock_lock(&lock);
+    int i = 0;
+    while (i < used && !(made[i].format == format && made[i].samples == samples && made[i].type == type)) i++;
+    if (i < used) {
+        state = made[i].state;
+    } else if (used < CAP) {
+        NSError *e = nil;
+        if (!library) library = [device newLibraryWithSource:[NSString stringWithUTF8String:CLEAR_RECT_SOURCE] options:nil error:&e];
+        if (library) {
+            static NSString *names[3] = { @"clear_rect_f", @"clear_rect_u", @"clear_rect_i" };
+            MTLRenderPipelineDescriptor *d = [MTLRenderPipelineDescriptor new];
+            d.vertexFunction = [library newFunctionWithName:@"clear_rect_v"];
+            d.fragmentFunction = [library newFunctionWithName:names[type]];
+            d.colorAttachments[0].pixelFormat = format;
+            d.rasterSampleCount = samples ? samples : 1;
+            state = [device newRenderPipelineStateWithDescriptor:d error:&e];
+        }
+        if (!state)
+            fprintf(stderr, "winmac_metal: no pipeline to clear a rectangle of format %lu, %lu samples, type %llu: %s\n",
+                    (unsigned long)format, (unsigned long)samples, type, e.localizedDescription.UTF8String ?: "?");
+        made[used].format = format; made[used].samples = samples; made[used].type = type; made[used].state = state;
+        used++;
+    }
+    os_unfair_lock_unlock(&lock);
+    return state;
 }
 
 // Compute kernels for GPU-side indirect RECTANGLE_LIST vertex expansion (3 corners -> 6 triangle vertices).
@@ -4453,6 +4809,20 @@ struct clamp_job {
 };
 _Static_assert(sizeof(struct clamp_job) == 48, "clamp_job must match MSL ClampJob (48 bytes)");
 
+// Keep the sizing pass and the encoder on the same direct path. The input
+// starts at the first operand after the K_INDIRECT header.
+static inline int direct_dispatch(const u64 *o, int mode)
+{
+    return mode > 0 && o[0] == 2 && o[1] && o[4] == 1 && !o[5];
+}
+
+static inline u64 clamp_bytes(const u64 *o, int mode)
+{
+    if (direct_dispatch(o, mode)) return 0;
+    u64 stride = o[0] >= 4 ? 32 : 20;
+    return ((o[4] * stride + 15) & ~15ull) + sizeof(struct clamp_job);
+}
+
 // Dispatches `n_jobs` clamp_job entries written at `scratch + jobs_off`.
 static void dispatch_clamp_batch(id<MTLComputeCommandEncoder> compute, id<MTLBuffer> scratch, u64 jobs_off, u64 n_jobs)
 {
@@ -4681,6 +5051,38 @@ static id<MTLTexture> rt_view_texture(NSUInteger w, NSUInteger h, NSMutableArray
     d.hazardTrackingMode = MTLHazardTrackingModeUntracked;
     rt_view_tex = [device newTextureWithDescriptor:d];
     return rt_view_tex;
+}
+
+// rt.rs allocates a private decode buffer per build call and a separate
+// position pool. Only consecutive writes to the same private output can
+// overlap in time. Keep a bounding interval for ALL writes since the last
+// barrier, so a backwards allocation cannot overlap an earlier dispatch.
+struct rt_write_run { u64 pass, buffer, lo, hi; };
+static inline int rt_independent(struct rt_write_run *run, u64 pass, u64 buffer,
+                                 u64 start, u64 end, int aliases)
+{
+    if (aliases || end <= start) {
+        run->buffer = 0;
+        return 0;
+    }
+    if (run->buffer == buffer && run->pass == pass && (start >= run->hi || end <= run->lo)) {
+        if (start < run->lo) run->lo = start;
+        if (end > run->hi) run->hi = end;
+        return 1;
+    }
+    *run = (struct rt_write_run){pass, buffer, start, end};
+    return 0;
+}
+
+static int rt_overlap_on(void)
+{
+    static int enabled;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        const char *v = getenv("WINMAC_METAL_RT_OVERLAP");
+        enabled = !v || strcmp(v, "0") != 0;
+    });
+    return enabled;
 }
 
 // WINMAC_METAL_RT_DECODE: the console's two input formats no Metal build takes, decoded by a compute pass ahead of the
@@ -5008,6 +5410,8 @@ static NTSTATUS submit(void *p)
         // WINMAC_METAL_ERROR_ENCODERS: the encoders' states kept for an error, and what is noted for a labelled one.
         NSMutableDictionary<NSString *, NSMutableString *> *enc_notes = nil;
         NSMutableString *enc_note = nil;
+        struct rt_write_run rt_run = {0};
+        const int rt_overlap = rt_overlap_on();
         int enc_is_decode = 0;
         if (error_encoders()) {
             MTLCommandBufferDescriptor *cd = [MTLCommandBufferDescriptor new];
@@ -5047,6 +5451,7 @@ static NTSTATUS submit(void *p)
         u64 cur_rpipe = 0, cur_rdstate = ~0ull, cur_rh[4][2] = {{0}};
         u64 cur_raster[7] = {0}, cur_blend[2] = {0}, cur_sref[2] = {0};
         int cur_has_raster = 0, cur_has_blend = 0, cur_has_sref = 0;
+        const int profile_cpu = ct_on();
         int compute_dirty = 0, render_dirty = 0, rect_expanded_next = 0;
         int compute_conc = 0, want_conc = 0;
         // Serial compute encoders match D3DMetal (`[commands computeCommandEncoder]`)
@@ -5096,11 +5501,11 @@ static NTSTATUS submit(void *p)
         u64 pass_w = 0, pass_h = 0;
 #define RESET_COMPUTE_CACHE() do { cur_cpipe = 0; cur_ch0 = 0; cur_ch1 = 0; cur_ctlab = 0; } while (0)
 #define RESET_RENDER_CACHE() do { cur_rpipe = 0; cur_rdstate = ~0ull; memset(cur_rh, 0, sizeof(cur_rh)); memset(cur_rtlab, 0, sizeof(cur_rtlab)); cur_has_raster = 0; cur_has_blend = 0; cur_has_sref = 0; } while (0)
-#define END_COMPUTE if (compute) { [compute updateFence:fence]; [compute endEncoding]; compute = nil; enc_is_decode = 0; compute_dirty = 0; compute_conc = 0; compute_wrote_since_enc = 0; ind_c_saw_barrier = 0; RESET_COMPUTE_CACHE(); }
+#define END_COMPUTE if (compute) { [compute updateFence:fence]; [compute endEncoding]; compute = nil; rt_run.buffer = 0; enc_is_decode = 0; compute_dirty = 0; compute_conc = 0; compute_wrote_since_enc = 0; ind_c_saw_barrier = 0; RESET_COMPUTE_CACHE(); }
 #define END_BLIT if (blit) { [blit updateFence:fence]; [blit endEncoding]; blit = nil; }
 #define END_RENDER if (render) { [render updateFence:fence afterStages:ALL_RENDER]; [render endEncoding]; render = nil; render_dirty = 0; rect_expanded_next = 0; pass_w = 0; pass_h = 0; RESET_RENDER_CACHE(); }
 #define COMPUTE if (compute && compute_conc != want_conc) { END_COMPUTE } \
-        if (!compute) { END_BLIT END_RENDER compute_conc = want_conc; atomic_fetch_add(&enc_compute, 1); \
+        if (!compute) { END_BLIT END_RENDER compute_conc = want_conc; if (profile_cpu) atomic_fetch_add(&enc_compute, 1); \
             if (gt_sb && gt_n < GT_MAX) { \
                 MTLComputePassDescriptor *cpd = [MTLComputePassDescriptor computePassDescriptor]; \
                 cpd.dispatchType = (serial_compute == 1 && !want_conc) ? MTLDispatchTypeSerial : MTLDispatchTypeConcurrent; \
@@ -5116,7 +5521,7 @@ static NTSTATUS submit(void *p)
             ENC_LABEL(compute, 'C') \
             [compute waitForFence:fence]; }
 #define BLIT if (!blit) { END_COMPUTE END_RENDER \
-            blit = [commands blitCommandEncoder]; atomic_fetch_add(&enc_blit, 1); \
+            blit = [commands blitCommandEncoder]; if (profile_cpu) atomic_fetch_add(&enc_blit, 1); \
             ENC_LABEL(blit, 'B') \
             [blit waitForFence:fence]; }
 #define END_ACCEL if (accel) { [accel updateFence:fence]; [accel endEncoding]; accel = nil; gt_cur = NULL; }
@@ -5175,26 +5580,30 @@ static NTSTATUS submit(void *p)
                     atomic_fetch_add(gpu_word, (u64)((done.GPUEndTime - done.GPUStartTime) * 1e9)); \
             }]; \
             atomic_fetch_add(&cb_inflight, 1); atomic_store(&cb_last_commit_ns, now_ns()); \
-            [_pre_cb commit]; \
+            commit_timed(_pre_cb); \
             commands = [queue commandBufferWithUnretainedReferences]; \
         } while (0)
         // Indirect commands + TLAB arguments: pre-size pooled scratch and TLAB
         // shared buffers in one pass so dispatches/draws use `setBufferOffset:`
         // instead of per-call `setBytes:`.
-        u64 indirect = 0, scratch_bytes = 16, tlab_bytes = 0;
+        u64 indirect = 0, scratch_bytes = 16, tlab_bytes = 0, direct_count = 0;
+        int has_indirect_draws = 0;
         u64 rect_expands = 0, rect_scratch_bytes = 0;
         u64 rt_scratch_bytes = 0, rt_scratch_one = 0, *rt_scratch_serial_slot = NULL;
         for (u64 i = 0; i < a->words;) {
             u64 h = w[i], k = h & 0xffff, l = (h >> 16) & 0xffff;
-            if (l == 0) break;
+            if (!l || l > a->words - i) break;
             if (k == K_DISPATCH && l == 12) {
                 tlab_bytes += (w[i + 5] + 15) & ~15ull;
             } else if (k == K_ARGS && l == 6) {
                 tlab_bytes += (w[i + 3] + 15) & ~15ull;
             } else if (k == K_INDIRECT && l == 17) {
                 indirect++;
-                u64 rec_bytes = w[i + 1] >= 4 ? 32 : 20;
-                scratch_bytes += ((w[i + 5] * rec_bytes + 15) & ~15ull) + sizeof(struct clamp_job);
+                // Preserve ordinal slots for mixed streams, including direct dispatches.
+                u64 bytes = clamp_bytes(w + i + 1, direct_ind_c);
+                scratch_bytes += bytes;
+                direct_count += bytes == 0;
+                has_indirect_draws |= w[i + 1] != 2;
                 if (w[i + 1] == 2) tlab_bytes += (w[i + 13] + 15) & ~15ull;
             } else if (k == K_EXPAND_RECTS_INDIRECT && l >= 9) {
                 rect_expands++;
@@ -5232,8 +5641,13 @@ static NTSTATUS submit(void *p)
         id<MTLBuffer> scratch = nil;
         int scratch_slot = -1;
         u64 *clamped_at = NULL, scratch_used = 16, indirect_seen = 0;
-        u64 done_serial = (indirect || tlab_bytes) ? event.signaledValue : 0;
-        if (indirect) {
+        int need_scratch = indirect != direct_count;
+        if (profile_cpu && direct_count) {
+            atomic_fetch_add(&scratch_saved, direct_count * (32 + sizeof(struct clamp_job)));
+            if (!need_scratch) atomic_fetch_add(&scratch_skips, 1);
+        }
+        u64 done_serial = (need_scratch || tlab_bytes) ? event.signaledValue : 0;
+        if (need_scratch) {
             for (int i = 0; i < 32; i++) {
                 if (scratch_buf[i] && scratch_serial[i] <= done_serial && scratch_buf[i].length >= scratch_bytes) {
                     scratch = scratch_buf[i];
@@ -5292,20 +5706,23 @@ static NTSTATUS submit(void *p)
         }
         u64 at = 0;
         int ok = 1;
-        u64 cur_begin[52], prev_begin[52];
-        int have_cur = 0, adj = 0, adj_bar = 0;
+        // The stream remains immutable until submit returns. Diagnostics can
+        // refer to pass headers directly without copying 52 words twice.
+        const u64 *cur_begin = NULL, *prev_begin = NULL;
+        int adj = 0, adj_bar = 0;
         while (at < a->words) {
             u64 header = w[at];
             u64 kind = header & 0xffff, len = (header >> 16) & 0xffff;
             if (len == 0 || at + len > a->words) { ok = 0; break; }
             const u64 *o = w + at + 1;
-            if (kind != K_PASS && kind != K_END_PASS) {
+            if (profile_cpu && kind != K_PASS && kind != K_END_PASS) {
                 if (adj && kind == K_BARRIER) { if (!adj_bar) atomic_fetch_add(&bp_bar, 1); adj_bar = 1; }
                 else { adj = 0; adj_bar = 0; }
             }
             if (gt_cur && gt_cur->kind == 1 && render
                 && (kind == K_DRAW || kind == K_DRAW_INDEXED || kind == K_DRAW_MESH || kind == K_DRAW_GEOMETRY))
                 gt_cur->calls++;
+            if (kind != K_RT_DECODE && kind != K_RT_POSITIONS) rt_run.buffer = 0;
             switch (kind) {
             case K_INDIRECT: {
                 if (len != 17) { ok = 0; break; }
@@ -5315,12 +5732,12 @@ static NTSTATUS submit(void *p)
                 u64 off = ~0ull;
                 if (o[0] == 2) {
                     COMPUTE
-                    int direct = direct_ind_c > 0 && o[5] == 0 && records == 1 && o[1];
+                    int direct = direct_dispatch(o, direct_ind_c);
                     if (direct) {
                         if (direct_ind_c == 2 && compute_wrote_since_enc && (ind_c_saw_barrier || (cur_cpipe && cur_cpipe != o[8]))) {
                             END_COMPUTE
                             COMPUTE
-                            atomic_fetch_add(&ind_direct_splits, 1);
+                            if (profile_cpu) atomic_fetch_add(&ind_direct_splits, 1);
                         }
                         off = 0;
                     } else if (clamped_at && clamped_at[k]) {
@@ -5333,7 +5750,7 @@ static NTSTATUS submit(void *p)
                             if (sl == 0) break;
                             if (skind == K_INDIRECT && sl == 17 && w[si + 1] == 2) {
                                 // One the direct path takes needs no clamped copy.
-                                int sdirect = direct_ind_c > 0 && w[si + 6] == 0 && w[si + 5] == 1;
+                                int sdirect = direct_dispatch(w + si + 1, direct_ind_c);
                                 if (!clamped_at[sk] && w[si + 5] && w[si + 2] && !sdirect) n_jobs++;
                                 sk++;
                             } else if (skind != K_DISPATCH) {
@@ -5351,7 +5768,7 @@ static NTSTATUS submit(void *p)
                                 if (sl == 0) break;
                                 if (skind == K_INDIRECT && sl == 17 && w[si + 1] == 2) {
                                     const u64 *co = w + si + 1;
-                                    int sdirect = direct_ind_c > 0 && co[5] == 0 && co[4] == 1;
+                                    int sdirect = direct_dispatch(co, direct_ind_c);
                                     if (!clamped_at[sk] && co[4] && co[1] && !sdirect) {
                                         u64 out_off = scratch_used;
                                         scratch_used += (co[4] * 20 + 15) & ~15ull;
@@ -5382,7 +5799,7 @@ static NTSTATUS submit(void *p)
                                 compute_dirty = 0;
                             }
                             dispatch_clamp_batch(compute, scratch, jobs_off, ji);
-                            atomic_fetch_add(&ind_clamp_batches, 1);
+                            if (profile_cpu) atomic_fetch_add(&ind_clamp_batches, 1);
                             // End and restart the compute encoder so the indirect command
                             // processor waits on the MTLFence before reading clamped args
                             // from `scratch` (`MTLBarrierScopeBuffers` only orders shader
@@ -5393,7 +5810,7 @@ static NTSTATUS submit(void *p)
                         off = clamped_at[k] ? clamped_at[k] : ~0ull;
                     }
                     if (off == ~0ull) break;
-                    atomic_fetch_add(direct ? &ind_direct : &ind_clamped, 1);
+                    if (profile_cpu) atomic_fetch_add(direct ? &ind_direct : &ind_clamped, 1);
                     // An indirect dispatch is counted for the GPU times as a dispatch is (its groups are the GPU's to know:
                     // shown as 0x0x0), and with WINMAC_METAL_GPU_TIMES at 2 or more its program has an encoder of its own.
                     // Uncounted, its time went to whichever dispatch came next in its encoder: an indirect dispatch of 3
@@ -5410,7 +5827,7 @@ static NTSTATUS submit(void *p)
                     }
                     if (compute_dirty && serial_compute == 2 && cur_cpipe && cur_cpipe != o[8]) {
                         [compute memoryBarrierWithScope:MTLBarrierScopeBuffers | MTLBarrierScopeTextures];
-                        atomic_fetch_add(&bar_auto, 1);
+                        if (profile_cpu) atomic_fetch_add(&bar_auto, 1);
                         compute_dirty = 0;
                     }
                     if (cur_cpipe != o[8]) { [compute setComputePipelineState:OBJ(o[8])]; cur_cpipe = o[8]; }
@@ -5477,7 +5894,7 @@ static NTSTATUS submit(void *p)
             }
             case K_DISPATCH:
                 if (len != 12) { ok = 0; break; }
-                atomic_fetch_add(&disp_n, 1);
+                if (profile_cpu) atomic_fetch_add(&disp_n, 1);
                 FP_COUNT(o[0]);
                 want_conc = serial_compute == 1 && conc_n && conc_pipe(o[0]);
                 // WINMAC_METAL_CONCURRENT_RUN=<n>: a run of n or more dispatches (with barriers between, which are kept) that
@@ -5507,7 +5924,7 @@ static NTSTATUS submit(void *p)
                 want_conc = 0;
                 if (compute_dirty && serial_compute >= 2 && cur_cpipe && cur_cpipe != o[0]) {
                     [compute memoryBarrierWithScope:MTLBarrierScopeBuffers | MTLBarrierScopeTextures];
-                    atomic_fetch_add(&bar_auto, 1);
+                    if (profile_cpu) atomic_fetch_add(&bar_auto, 1);
                     compute_dirty = 0;
                 }
                 if (gt_cur && gt_cur->kind == 0 && compute) {
@@ -5545,10 +5962,11 @@ static NTSTATUS submit(void *p)
                     // encoder, for WINMAC_METAL_CONCURRENT_PIPES, keeps it).
                     static int no_bar = -1;
                     if (no_bar < 0) { const char *e = getenv("WINMAC_METAL_SERIAL_NO_BARRIER"); no_bar = e && strcmp(e, "0") != 0; }
-                    if (no_bar && serial_compute == 1 && !compute_conc) atomic_fetch_add(&bar_skipped, 1);
-                    else {
+                    if (no_bar && serial_compute == 1 && !compute_conc) {
+                        if (profile_cpu) atomic_fetch_add(&bar_skipped, 1);
+                    } else {
                         [compute memoryBarrierWithScope:MTLBarrierScopeBuffers | MTLBarrierScopeTextures];
-                        atomic_fetch_add(&bar_sent, 1);
+                        if (profile_cpu) atomic_fetch_add(&bar_sent, 1);
                     }
                     compute_dirty = 0;
                 }
@@ -5622,9 +6040,15 @@ static NTSTATUS submit(void *p)
                 static float env_j_sign_x = 1.0f, env_j_sign_y = 1.0f;
                 static float env_mv_sign_x = 1.0f, env_mv_sign_y = 1.0f;
                 static float env_sharp = -1.0f;
-                static int env_auto_exp = 0;
+                static int env_auto_exp = 0, env_preserve_motion = 0;
                 if (!env_init) {
                     env_init = 1;
+                    // Mode 2 repairs invalid vectors but keeps valid road and vehicle
+                    // motion separate at depth edges. Camera handling stays unchanged.
+                    const char *pm = getenv("WINMAC_METALFX_FG_PRESERVE");
+                    env_preserve_motion = pm && strcmp(pm, "1") == 0;
+                    if (env_preserve_motion)
+                        fprintf(stderr, "winmac_metal: FG clean-up will preserve valid motion vectors\n");
                     const char *s = getenv("WINMAC_METALFX_SHARPNESS");
                     if (s && s[0]) env_sharp = strtof(s, NULL);
                     const char *ae = getenv("WINMAC_METALFX_AUTO_EXPOSURE");
@@ -5686,17 +6110,7 @@ static NTSTATUS submit(void *p)
                             [cb_retain addObject:mfx_temporal];
                             mfx_temporal = nil;
                         }
-                        MTLFXTemporalScalerDescriptor *md = [MTLFXTemporalScalerDescriptor new];
-                        md.colorTextureFormat = want.color_fmt;
-                        md.depthTextureFormat = want.depth_fmt;
-                        md.motionTextureFormat = want.motion_fmt;
-                        md.outputTextureFormat = MTLPixelFormatRGBA16Float;
-                        md.inputWidth = want.in_w;
-                        md.inputHeight = want.in_h;
-                        md.outputWidth = want.out_w;
-                        md.outputHeight = want.out_h;
-                        md.autoExposureEnabled = auto_exp ? YES : NO;
-                        md.requiresSynchronousInitialization = YES;
+                        MTLFXTemporalScalerDescriptor *md = mfx_descriptor(want);
                         if (dyn_res) {
                             md.inputContentPropertiesEnabled = YES;
                             float min_s = [MTLFXTemporalScalerDescriptor supportedInputContentMinScaleForDevice:device];
@@ -5714,7 +6128,7 @@ static NTSTATUS submit(void *p)
                         if (jit_mv && [md respondsToSelector:@selector(setJitteredMotionVectorsEnabled:)]) {
                             ((void (*)(id, SEL, BOOL))objc_msgSend)(md, @selector(setJitteredMotionVectorsEnabled:), YES);
                         }
-                        mfx_temporal = [md newTemporalScalerWithDevice:device];
+                        mfx_temporal = mfx_take_prewarmed(want) ?: [md newTemporalScalerWithDevice:device];
                         if (mfx_temporal) {
                             mfx_temporal_k = want;
                             just_created = 1;
@@ -5806,7 +6220,7 @@ static NTSTATUS submit(void *p)
                                 }
                             }];
                             atomic_fetch_add(&cb_inflight, 1);
-                            [mfx_cb commit];
+                            commit_timed(mfx_cb);
                             // Copy / sharpen / RGB9E5-pack MetalFX output into the title's destination texture.
                             id<MTLComputePipelineState> fp = mfx_finish_pipeline(dst_rgb9e5 ? 1 : 0);
                             if (fp) {
@@ -5864,7 +6278,7 @@ static NTSTATUS submit(void *p)
                                     fg_mv_scale_custom ? fg_mv_sx : smv_sx,
                                     fg_mv_scale_custom ? fg_mv_sy : smv_sy,
                                     (uflags & 0x8ull) != 0 ? 1u : 0u,
-                                    fg_clean() ? 1u : 0u,
+                                    fg_clean() ? (env_preserve_motion ? 2u : 1u) : 0u,
                                 };
                                 COMPUTE
                                 if (compute_dirty) [compute memoryBarrierWithScope:MTLBarrierScopeBuffers | MTLBarrierScopeTextures];
@@ -5952,7 +6366,7 @@ static NTSTATUS submit(void *p)
                                 }
                             }];
                             atomic_fetch_add(&cb_inflight, 1);
-                            [mfx_cb commit];
+                            commit_timed(mfx_cb);
                             id<MTLComputePipelineState> fp = mfx_finish_pipeline(dst_rgb9e5 ? 1 : 0);
                             if (fp) {
                                 struct mfx_finish_args fa = { out_w, out_h, use_sharp, 0.0f };
@@ -5991,7 +6405,7 @@ static NTSTATUS submit(void *p)
                 break;
             }
             case K_COPY:
-                atomic_fetch_add(&cmd_copy, 1);
+                if (profile_cpu) atomic_fetch_add(&cmd_copy, 1);
                 if (len != 6) { ok = 0; break; }
                 FP_COUNT(o[2] | 1);
                 BLIT
@@ -5999,7 +6413,7 @@ static NTSTATUS submit(void *p)
                 [blit copyFromBuffer:OBJ(o[0]) sourceOffset:o[1] toBuffer:OBJ(o[2]) destinationOffset:o[3] size:o[4]];
                 break;
             case K_FILL:
-                atomic_fetch_add(&cmd_fill, 1);
+                if (profile_cpu) atomic_fetch_add(&cmd_fill, 1);
                 if (len != 5) { ok = 0; break; }
                 FP_COUNT(o[0] | 2);
                 BLIT
@@ -6007,7 +6421,7 @@ static NTSTATUS submit(void *p)
                 [blit fillBuffer:OBJ(o[0]) range:NSMakeRange(o[1], o[2]) value:(uint8_t)o[3]];
                 break;
             case K_PASS: {
-                if (len >= 53) {
+                if (profile_cpu && len >= 53) {
                     atomic_fetch_add(&bp_passes, 1);
                     if (adj) {
                         if (!adj_bar) atomic_fetch_add(&bp_pairs, 1);
@@ -6023,7 +6437,7 @@ static NTSTATUS submit(void *p)
                         if (same && !adj_bar) { atomic_fetch_add(&bp_same, 1); if (!clear) atomic_fetch_add(&bp_merge, 1); }
                         if (same && adj_bar) { atomic_fetch_add(&bp_bar_same, 1); if (!clear) atomic_fetch_add(&bp_bar_merge, 1); }
                     }
-                    memcpy(cur_begin, o, 52 * sizeof(u64)); have_cur = 1; adj = 0; adj_bar = 0;
+                    cur_begin = o; adj = 0; adj_bar = 0;
                 }
                 if (len != 53) { ok = 0; break; }
                 // WINMAC_METAL_GPU_TIMES=3: what the first passes on targets 3000 texels wide or more are made of.
@@ -6048,7 +6462,7 @@ static NTSTATUS submit(void *p)
                 END_BLIT
                 END_RENDER
                 // The pass's indirect draws, clamped in one batched compute dispatch before it starts.
-                if (clamped_at && scratch) {
+                if (has_indirect_draws && clamped_at && scratch) {
                     u64 n_jobs = 0;
                     for (u64 i = at + len; i < a->words;) {
                         u64 h = w[i], l = (h >> 16) & 0xffff;
@@ -6246,7 +6660,7 @@ static NTSTATUS submit(void *p)
                 break;
             }
             case K_END_PASS:
-                if (have_cur) { memcpy(prev_begin, cur_begin, sizeof prev_begin); adj = 1; }
+                if (cur_begin) { prev_begin = cur_begin; adj = 1; }
                 END_RENDER
                 break;
             case K_RENDER_PIPELINE:
@@ -6374,7 +6788,7 @@ static NTSTATUS submit(void *p)
                                 instanceCount:o[5] baseVertex:(NSInteger)o[6] baseInstance:o[7]];
                 break;
             case K_UPLOAD:
-                atomic_fetch_add(&cmd_upload, 1);
+                if (profile_cpu) atomic_fetch_add(&cmd_upload, 1);
                 if (len != 14) { ok = 0; break; }
                 FP_COUNT(o[4] | 3);
                 BLIT
@@ -6386,7 +6800,7 @@ static NTSTATUS submit(void *p)
                              options:depth_plane_option(OBJ(o[4]))];
                 break;
             case K_COPY_TEXTURE:
-                atomic_fetch_add(&cmd_copytex, 1);
+                if (profile_cpu) atomic_fetch_add(&cmd_copytex, 1);
                 if (len != 16) { ok = 0; break; }
                 FP_COUNT(o[9] | 4);
                 BLIT
@@ -6395,8 +6809,70 @@ static NTSTATUS submit(void *p)
                            sourceSize:MTLSizeMake(o[6], o[7], o[8]) toTexture:OBJ(o[9]) destinationSlice:o[10]
                      destinationLevel:o[11] destinationOrigin:MTLOriginMake(o[12], o[13], o[14])];
                 break;
+            case K_RESOLVE: {
+                // An empty render pass that loads the multisample texture and resolves it into the single-sample
+                // one, keeping the multisample texels for later passes. Colour formats only (the caller checks).
+                if (len != 7 || !o[0] || !o[3]) { ok = 0; break; }
+                __unsafe_unretained id<MTLTexture> ms = OBJ(o[0]), one = OBJ(o[3]);
+                if (ms.sampleCount < 2 || one.sampleCount != 1 || ms.pixelFormat != one.pixelFormat) { ok = 0; break; }
+                END_COMPUTE END_BLIT END_RENDER
+                MTLRenderPassDescriptor *pass = [MTLRenderPassDescriptor renderPassDescriptor];
+                __unsafe_unretained MTLRenderPassColorAttachmentDescriptor *ra = pass.colorAttachments[0];
+                ra.texture = ms;
+                ra.slice = o[1];
+                ra.level = o[2];
+                ra.loadAction = MTLLoadActionLoad;
+                ra.storeAction = MTLStoreActionStoreAndMultisampleResolve;
+                ra.resolveTexture = one;
+                ra.resolveSlice = o[4];
+                ra.resolveLevel = o[5];
+                render = [commands renderCommandEncoderWithDescriptor:pass];
+                ENC_LABEL(render, 'R')
+                if (!render) { ok = 0; break; }
+                RESET_RENDER_CACHE();
+                [render waitForFence:fence beforeStages:ALL_RENDER];
+                END_RENDER
+                break;
+            }
+            case K_CLEAR_RECT: {
+                // A pass on each slice that loads it and draws the colour over the scissor rectangle; the
+                // texels outside the rectangle stay.
+                if (len != 10 || !o[0] || o[4] > 2) { ok = 0; break; }
+                __unsafe_unretained id<MTLTexture> ct = OBJ(o[0]);
+                if (o[2] >= ct.mipmapLevelCount) { ok = 0; break; }
+                u64 cw = MAX(ct.width >> o[2], 1), ch = MAX(ct.height >> o[2], 1);
+                u64 cx = o[5] & 0xffffffff, cy = o[5] >> 32, rw = o[6] & 0xffffffff, rh = o[6] >> 32;
+                if (cx >= cw || cy >= ch || !rw || !rh) break;
+                if (rw > cw - cx) rw = cw - cx;
+                if (rh > ch - cy) rh = ch - cy;
+                id<MTLRenderPipelineState> cp = clear_rect_pipeline(ct.pixelFormat, ct.sampleCount, o[4]);
+                if (!cp) break;
+                uint32_t cv[4] = { (uint32_t)o[7], (uint32_t)(o[7] >> 32), (uint32_t)o[8], (uint32_t)(o[8] >> 32) };
+                END_COMPUTE END_BLIT END_RENDER
+                for (u64 cs = 0; cs < (o[3] ? o[3] : 1); cs++) {
+                    MTLRenderPassDescriptor *pass = [MTLRenderPassDescriptor renderPassDescriptor];
+                    __unsafe_unretained MTLRenderPassColorAttachmentDescriptor *ra = pass.colorAttachments[0];
+                    ra.texture = ct;
+                    ra.level = o[2];
+                    if (ct.textureType == MTLTextureType3D) ra.depthPlane = o[1] + cs;
+                    else ra.slice = o[1] + cs;
+                    ra.loadAction = MTLLoadActionLoad;
+                    ra.storeAction = MTLStoreActionStore;
+                    render = [commands renderCommandEncoderWithDescriptor:pass];
+                    ENC_LABEL(render, 'R')
+                    if (!render) { ok = 0; break; }
+                    RESET_RENDER_CACHE();
+                    [render waitForFence:fence beforeStages:ALL_RENDER];
+                    [render setRenderPipelineState:cp];
+                    [render setScissorRect:(MTLScissorRect){ cx, cy, rw, rh }];
+                    [render setFragmentBytes:cv length:sizeof(cv) atIndex:0];
+                    [render drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
+                    END_RENDER
+                }
+                break;
+            }
             case K_DOWNLOAD:
-                atomic_fetch_add(&cmd_download, 1);
+                if (profile_cpu) atomic_fetch_add(&cmd_download, 1);
                 if (len != 14) { ok = 0; break; }
                 FP_COUNT(o[0] | 5);
                 BLIT
@@ -6556,7 +7032,7 @@ static NTSTATUS submit(void *p)
                 break;
             }
             case K_CLEAR_UAV: {
-                atomic_fetch_add(&cmd_clearuav, 1);
+                if (profile_cpu) atomic_fetch_add(&cmd_clearuav, 1);
                 if (len != 8) { ok = 0; break; }
                 FP_COUNT(o[1] | 6);
                 u64 mode = o[0];
@@ -6617,7 +7093,10 @@ static NTSTATUS submit(void *p)
                 }
                 // Usage bit 8 (RT_REFIT): the structure is refitted where it stands from the same geometries moved.
                 if (o[1] & 0x100)
-                    [accel refitAccelerationStructure:OBJ(o[0]) descriptor:rt_bottom(o + 5, o[3], o[1], o[4]) destination:nil scratchBuffer:rt_scratch scratchBufferOffset:rt_at];
+                    // rt_bottom supplies triangle vertices and no per-primitive payload.
+                    [accel refitAccelerationStructure:OBJ(o[0]) descriptor:rt_bottom(o + 5, o[3], o[1], o[4])
+                        destination:nil scratchBuffer:rt_scratch scratchBufferOffset:rt_at
+                        options:MTLAccelerationStructureRefitOptionVertexData];
                 else
                     [accel buildAccelerationStructure:OBJ(o[0]) descriptor:rt_bottom(o + 5, o[3], o[1], o[4]) scratchBuffer:rt_scratch scratchBufferOffset:rt_at];
                 END_ACCEL_RUN
@@ -6679,9 +7158,13 @@ static NTSTATUS submit(void *p)
                 GT_OWNED(GT_DECODE + o[0])
                 if (enc_notes && !enc_is_decode) { ENC_NOTED(compute, 'D') enc_is_decode = 1; }
                 if (enc_note && enc_is_decode) [enc_note appendFormat:@" [%s at %llu: %llu from %llu (bound at %llu, %llu words) of %lu%s, to %llu of %lu, argument %llu, most %llu]", o[0] ? "positions" : "indices", at, o[5], o[2], dat, dlimit, (unsigned long)dsrc.length, dlimit ? "" : " UNMAPPED", o[4], (unsigned long)dout.length, o[6], o[7]];
-                if (compute_dirty) [compute memoryBarrierWithScope:MTLBarrierScopeBuffers | MTLBarrierScopeTextures];
-                [compute setComputePipelineState:dp];
-                RESET_COMPUTE_CACHE();
+                int independent = rt_overlap && rt_independent(&rt_run, GT_DECODE + o[0], o[3],
+                    o[4], o[4] + 12 * dthreads, o[1] == o[3]);
+                if (!independent) {
+                    if (compute_dirty) [compute memoryBarrierWithScope:MTLBarrierScopeBuffers | MTLBarrierScopeTextures];
+                    [compute setComputePipelineState:dp];
+                    RESET_COMPUTE_CACHE();
+                }
                 [compute setBuffer:dsrc offset:dat atIndex:0];
                 [compute setBuffer:dout offset:o[4] atIndex:1];
                 [compute setBytes:&da length:sizeof da atIndex:2];
@@ -6733,9 +7216,14 @@ static NTSTATUS submit(void *p)
                 GT_OWN(GT_POSITIONS)
                 COMPUTE
                 GT_OWNED(GT_POSITIONS)
-                if (compute_dirty) [compute memoryBarrierWithScope:MTLBarrierScopeBuffers | MTLBarrierScopeTextures];
-                [compute setComputePipelineState:pp];
-                RESET_COMPUTE_CACHE();
+                int independent = rt_overlap && rt_independent(&rt_run, GT_POSITIONS, o[0],
+                    o[1] + o[2] + 36 * o[3], o[1] + o[2] + 36 * (o[3] + ptriangles),
+                    g[0] == o[0] || g[4] == o[0] || g[9] == o[0]);
+                if (!independent) {
+                    if (compute_dirty) [compute memoryBarrierWithScope:MTLBarrierScopeBuffers | MTLBarrierScopeTextures];
+                    [compute setComputePipelineState:pp];
+                    RESET_COMPUTE_CACHE();
+                }
                 [compute setBuffer:pvb offset:pvat atIndex:0];
                 [compute setBuffer:pib ? pib : pvb offset:pib ? piat : pvat atIndex:1];
                 [compute setBuffer:g[9] ? OBJ(g[9]) : pvb offset:g[9] ? g[10] : pvat atIndex:2];
@@ -6790,7 +7278,7 @@ static NTSTATUS submit(void *p)
         os_unfair_lock_lock(&residency_lock);
         drain_pending_residency();
         if (residency_dirty) {
-            u64 rc0 = rs_on() ? now_ns() : 0;
+            u64 rc0 = ct_on() ? now_ns() : 0;
             u64 began = commit_begin();
             [residency commit];
             if (keep_ms() || detach_on()) keep_resident();
@@ -6847,24 +7335,12 @@ static NTSTATUS submit(void *p)
                 else if (hdl - tl_last_dump > 60.0) { if (tl_last_dump > 0 && tl_head >= 40) tl_dump(); tl_last_dump = hdl; }
                 os_unfair_lock_unlock(&tl_lock);
             }
-            if (getenv("WINMAC_METAL_CPU_TIMES") && done.status == MTLCommandBufferStatusCompleted && done.GPUEndTime > done.GPUStartTime) {
-                os_unfair_lock_lock(&gap_lock);
-                double gap = gap_last_end > 0 ? done.GPUStartTime - gap_last_end : 0;
-                if (done.GPUEndTime > gap_last_end) gap_last_end = done.GPUEndTime;
-                os_unfair_lock_unlock(&gap_lock);
-                atomic_fetch_add(&gap_busy_ns, (u64)((done.GPUEndTime - done.GPUStartTime) * 1e9));
-                atomic_fetch_add(&gap_cbs, 1);
-                if (gap > 0 && gap < 1.0) {
-                    atomic_fetch_add(&gap_idle_ns, (u64)(gap * 1e9));
-                    if (gap > 0.001) { atomic_fetch_add(&gap_big_ns, (u64)(gap * 1e9)); atomic_fetch_add(&gap_big_n, 1); }
-                }
-            }
             if (!completion_word) return;
             u64 seen = atomic_load(completion_word);
             while (seen < serial && !atomic_compare_exchange_weak(completion_word, &seen, serial)) {}
         }];
         atomic_fetch_add(&cb_inflight, 1); atomic_store(&cb_last_commit_ns, now_ns());
-        [commands commit];
+        commit_timed(commands);
         pthread_mutex_unlock(&submit_lock);
         a->serial = serial;
         a->ok = 1;
@@ -7350,12 +7826,6 @@ static NTSTATUS make_buffer(void *p)
 static const char *const ct_names[CT_N] = { "init", "nop", "layer", "present", "wrap", "release", "pipeline", "submit", "wait", "texture", "sampler",
     "tex_region", "graphics", "depth", "view", "buffer_view", "buffer", "resident", "panel" };
 static _Atomic u64 ct_ns[CT_N], ct_calls[CT_N], ct_last;
-static int ct_on(void)
-{
-    static int on = -1;
-    if (on < 0) on = getenv("WINMAC_METAL_CPU_TIMES") != NULL;
-    return on;
-}
 static void ct_note(int i, u64 ns)
 {
     atomic_fetch_add(&ct_ns[i], ns);
@@ -7388,6 +7858,8 @@ static void ct_note(int i, u64 ns)
     n += snprintf(line + n, sizeof line - n, " | gpu busy %llu ms idle %llu ms (gaps>1ms %llu ms/%llu) in %llu CBs",
                   atomic_exchange(&gap_busy_ns, 0) / 1000000, atomic_exchange(&gap_idle_ns, 0) / 1000000,
                   atomic_exchange(&gap_big_ns, 0) / 1000000, atomic_exchange(&gap_big_n, 0), atomic_exchange(&gap_cbs, 0));
+    snprintf(line + n, sizeof line - n, " (before commit %llu ms) | indirect scratch skipped %llu submits, %llu KiB avoided",
+             atomic_exchange(&gap_late_ns, 0) / 1000000, atomic_exchange(&scratch_skips, 0), atomic_exchange(&scratch_saved, 0) / 1024);
     fprintf(stderr, "%s\n", line);
 }
 // WINMAC_METAL_COMMIT_LOG=1 (with WINMAC_METAL_HITCH_MS): a line for each call of 5 ms or more but the wait for a

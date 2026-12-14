@@ -35,6 +35,40 @@ use bridge::{
 pub(crate) use bridge::{DepthArgs, SamplerArgs, TextureArgs, VertexInput, ViewArgs, blend_word};
 pub(crate) use stream::{Handle, Stream};
 
+thread_local! {
+    /// Within [`only_cached`]: pipelines take their programs from the IR
+    /// cache only, and whether one was refused for that.
+    static ONLY_CACHED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    static NOT_CACHED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Runs `f` with this thread's pipelines made from the library's IR cache
+/// only: a pipeline with a program not there is refused, and the second
+/// value is true, instead of converting it.
+pub(crate) fn only_cached<T>(f: impl FnOnce() -> T) -> (T, bool) {
+    ONLY_CACHED.set(true);
+    NOT_CACHED.set(false);
+    let made = f();
+    ONLY_CACHED.set(false);
+    (made, NOT_CACHED.take())
+}
+
+/// The bridge's `kind` bit for [`only_cached`], and whether `ok` says the
+/// IR cache lacked a program.
+fn cached_kind() -> u64 {
+    if ONLY_CACHED.get() { bridge::ONLY_CACHED } else { 0 }
+}
+/// Within [`only_cached`]: whether a pipeline was refused for a program
+/// not in the IR cache (no refusal to report).
+pub(crate) fn not_cached() -> bool {
+    NOT_CACHED.get()
+}
+fn note_not_cached(ok: u64) {
+    if ok == 2 {
+        NOT_CACHED.set(true);
+    }
+}
+
 /// Whether `WINMAC_GPU=metal` asks for this backend (read once).
 pub(crate) fn on() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
@@ -81,6 +115,44 @@ static ERRORS: AtomicU64 = AtomicU64::new(0);
 /// The GPU's time running command buffers, summed (ns; the library adds).
 static GPU_NS: AtomicU64 = AtomicU64::new(0);
 
+/// The folder the library keeps converted shaders and compiled pipelines
+/// in across runs ([`use_cache`]).
+static CACHE_DIR: OnceLock<std::path::PathBuf> = OnceLock::new();
+
+/// Keeps the library's converted shaders and compiled pipelines in `dir`
+/// across runs (a folder of WinMac's cache, beside the translated shaders).
+/// Before the backend is made; `WINMAC_METAL_CACHE` set for the library
+/// wins (`0`: none).
+pub fn use_cache(dir: std::path::PathBuf) {
+    let _ = CACHE_DIR.set(dir);
+}
+
+/// `path` as the host sees it, through Wine's `wine_get_unix_file_name`;
+/// `None` outside Wine or for a path with no host file.
+fn unix_path(path: &std::path::Path) -> Option<String> {
+    use std::os::windows::ffi::OsStrExt;
+    use windows_sys::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress};
+    use windows_sys::Win32::System::Memory::{GetProcessHeap, HeapFree};
+    type UnixName = unsafe extern "system" fn(*const u16) -> *mut u8;
+    let wide: Vec<u16> = path.as_os_str().encode_wide().chain(Some(0)).collect();
+    let kernel32: Vec<u16> = "kernel32.dll".encode_utf16().chain(Some(0)).collect();
+    // SAFETY: loader calls with NUL-ended names; Wine's export takes a
+    // NUL-ended wide path and returns a NUL-ended string from the process
+    // heap (null on failure), which is freed here.
+    unsafe {
+        let module = GetModuleHandleW(kernel32.as_ptr());
+        let f = GetProcAddress(module, c"wine_get_unix_file_name".as_ptr().cast())?;
+        let f: UnixName = std::mem::transmute(f);
+        let name = f(wide.as_ptr());
+        if name.is_null() {
+            return None;
+        }
+        let text = std::ffi::CStr::from_ptr(name.cast()).to_str().ok().map(str::to_owned);
+        HeapFree(GetProcessHeap(), 0, name.cast());
+        text
+    }
+}
+
 fn make() -> Result<Metal, String> {
     let bridge = Bridge::load()?;
     let mut init = InitArgs {
@@ -95,7 +167,13 @@ fn make() -> Result<Metal, String> {
         max_samplers: 0,
         name: [0; 64],
         err: [0; 128],
+        cache: [0; 512],
     };
+    if let Some(dir) = CACHE_DIR.get().and_then(|d| unix_path(d))
+        && dir.len() < init.cache.len()
+    {
+        init.cache[..dir.len()].copy_from_slice(dir.as_bytes());
+    }
     // SAFETY: the entry's struct.
     unsafe { bridge.call(Call::Init, &mut init) };
     if init.ok == 0 {
@@ -278,7 +356,7 @@ impl Metal {
     /// signature.
     pub(crate) fn compute_pipeline(&self, dxil: &[u8]) -> Result<ComputePipeline, String> {
         let mut a = PipelineArgs {
-            kind: 0,
+            kind: cached_kind(),
             dxil: dxil.as_ptr() as u64,
             len: dxil.len() as u64,
             ok: 0,
@@ -290,7 +368,8 @@ impl Metal {
         };
         // SAFETY: the entry's struct; `dxil` outlives the call.
         unsafe { self.bridge.call(Call::Pipeline, &mut a) };
-        if a.ok == 0 {
+        note_not_cached(a.ok);
+        if a.ok != 1 {
             return Err(bridge::text(&a.err));
         }
         tracing::debug!(convert_us = a.convert_us, build_us = a.build_us, "metal: compute pipeline");
@@ -318,7 +397,7 @@ impl Metal {
         };
         let mesh = kind == 2;
         let mut a = bridge::GraphicsArgs {
-            kind,
+            kind: kind | cached_kind(),
             first: first.as_ptr() as u64,
             first_len: first.len() as u64,
             geometry: geometry.map_or(0, |g| g.as_ptr() as u64),
@@ -343,7 +422,8 @@ impl Metal {
         };
         // SAFETY: the entry's struct; the containers outlive the call.
         unsafe { self.bridge.call(Call::Graphics, &mut a) };
-        if a.ok == 0 {
+        note_not_cached(a.ok);
+        if a.ok != 1 {
             return Err(bridge::text(&a.err));
         }
         tracing::debug!(convert_us = a.convert_us, build_us = a.build_us, mesh, "metal: render pipeline");

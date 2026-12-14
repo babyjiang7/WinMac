@@ -85,6 +85,11 @@ pub(crate) enum Kind {
     /// `WINMAC_DRAIN_BEFORE`: the command buffer is committed here; with 1, the encoding thread
     /// waits until the GPU has run it ([`Stream::drain`]).
     Drain = 42,
+    /// `ResolveSubresource`: a multisample texture's slice into a single-sample texture's
+    /// level and slice ([`Stream::resolve`]).
+    Resolve = 43,
+    /// `ClearRenderTargetView` of a rectangle, drawn ([`Stream::clear_rect`]).
+    ClearRect = 44,
 }
 
 /// The pass of [`Stream::rt_decode`].
@@ -374,11 +379,19 @@ impl Stream {
         let at = self.bytes.len();
         self.last_kept = at;
         let units = arguments.len().div_ceil(16);
-        self.bytes.resize(at + units, 0);
-        // SAFETY: `bytes` has `units * 16` bytes from `at`; u128 has no
-        // invalid bit patterns.
+        self.bytes.reserve(units);
+        // SAFETY: reserve provides units * 16 spare bytes. The copy and
+        // zero padding initialize all of them before set_len. The source
+        // cannot alias this exclusively borrowed vector, and every bit
+        // pattern is valid for u128.
         unsafe {
-            std::ptr::copy_nonoverlapping(arguments.as_ptr(), self.bytes.as_mut_ptr().add(at).cast::<u8>(), arguments.len());
+            let dst = self.bytes.spare_capacity_mut().as_mut_ptr().cast::<u8>();
+            std::ptr::copy_nonoverlapping(arguments.as_ptr(), dst, arguments.len());
+            let padding = units * 16 - arguments.len();
+            if padding != 0 {
+                dst.add(arguments.len()).write_bytes(0, padding);
+            }
+            self.bytes.set_len(at + units);
         }
         at
     }
@@ -590,6 +603,34 @@ impl Stream {
     /// Commits the command buffer here ([`Kind::Drain`]); `wait`: and waits for the GPU to run it.
     pub(crate) fn drain(&mut self, wait: bool) {
         self.push(Kind::Drain, &[u64::from(wait)]);
+    }
+
+    /// Resolves multisample texture `from` (texture, level, slice) into single-sample `to`
+    /// (texture, level, slice) of the same colour pixel format.
+    pub(crate) fn resolve(&mut self, from: (Handle, u32, u32), to: (Handle, u32, u32)) {
+        let w = |v: u32| u64::from(v);
+        self.push(Kind::Resolve, &[from.0, w(from.2), w(from.1), to.0, w(to.2), w(to.1)]);
+    }
+
+    /// Clears rectangle `rect` (x, y, width, height) of `place` (level, first slice, slices) of render
+    /// target `target` to `values` by drawing them, for a target no compute clear can write. `kind`: 0
+    /// `values` are float bits, 1 unsigned, 2 signed, as the target's format is. Outside a render pass.
+    pub(crate) fn clear_rect(&mut self, target: Handle, place: (u32, u32, u32), kind: u64, rect: [u32; 4], values: [u32; 4]) {
+        let pair = |a: u32, b: u32| u64::from(a) | u64::from(b) << 32;
+        self.push(
+            Kind::ClearRect,
+            &[
+                target,
+                u64::from(place.1),
+                u64::from(place.0),
+                u64::from(place.2),
+                kind,
+                pair(rect[0], rect[1]),
+                pair(rect[2], rect[3]),
+                pair(values[0], values[1]),
+                pair(values[2], values[3]),
+            ],
+        );
     }
 
     /// One stage's root arguments (at buffer 2) and heaps (at 0 and 1).
@@ -936,6 +977,27 @@ impl Stream {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn argument_copies_clear_only_padding_and_preserve_earlier_blocks() {
+        let mut stream = Stream::default();
+        // Reuse nonzero capacity so missing padding writes cannot pass by chance.
+        stream.bytes.resize(64, u128::MAX);
+        stream.bytes.clear();
+        let mut expected = Vec::new();
+        for len in (0..=65).chain([127, 128, 129, 4095, 4096, 4097, 0]) {
+            let args: Vec<u8> = (0..len).map(|i| (i + len) as u8).collect();
+            let at = stream.keep(&args);
+            assert_eq!(at, expected.len());
+            assert_eq!(stream.last_kept, at);
+            for chunk in args.chunks(16) {
+                let mut block = [0; 16];
+                block[..chunk.len()].copy_from_slice(chunk);
+                expected.push(u128::from_ne_bytes(block));
+            }
+            assert_eq!(stream.bytes, expected);
+        }
+    }
 
     #[test]
     fn title_addresses_resolve_again_at_submission() {

@@ -9,6 +9,17 @@ use windows_sys::Win32::System::Memory::{MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, P
 
 use super::*;
 
+/// The cache folder WinMac names reaches the library as the host's path
+/// (`use_cache`): a folder on Wine's C: drive is a folder of the prefix.
+#[test]
+fn a_windows_folder_is_named_to_the_library_by_its_host_path() {
+    let Some(path) = super::unix_path(std::path::Path::new(r"C:\windows")) else {
+        println!("SKIPPED a_windows_folder_is_named_to_the_library_by_its_host_path: not under Wine");
+        return;
+    };
+    assert!(path.starts_with('/') && path.ends_with("/drive_c/windows"), "{path}");
+}
+
 fn bridge(test: &str) -> Option<&'static Metal> {
     let m = metal();
     if m.is_none() {
@@ -344,6 +355,59 @@ fn check_triangle(name: &str, mesh: bool, fragment: &[u8], want: [u8; 4]) {
     assert_eq!(wrong, 0, "{wrong} of 4096 pixels are not {want:?}; the first is {:?}", &pixels[..4]);
     for h in [target.handle, pipeline.handle] {
         m.release(h);
+    }
+}
+
+/// `ClearRenderTargetView` of a rectangle of a target made without shader write (`Stream::clear_rect`):
+/// the rectangle takes the colour and every texel outside it keeps the one it had. Float, sRGB and
+/// integer targets, whose colours a float program, the sRGB encoding and an integer program write. Built with
+/// the tests that read textures back (`WINMAC_HELPER_DXC`).
+#[cfg(winmac_dxc_metal)]
+#[test]
+fn a_rectangle_clear_of_a_target_with_no_shader_write_keeps_the_texels_outside() {
+    let name = "a_rectangle_clear_of_a_target_with_no_shader_write_keeps_the_texels_outside";
+    let Some(m) = bridge(name) else { return };
+    const RGBA8_UNORM: u64 = 70;
+    const RGBA8_UNORM_SRGB: u64 = 71;
+    const RGBA8_UINT: u64 = 73;
+    let (x, y, w, h) = (8usize, 16usize, 24usize, 32usize);
+    // Format, the colour the whole target is cleared to and its bytes, the clear program's kind and
+    // words for the rectangle, and the rectangle's bytes.
+    let cases = [
+        (RGBA8_UNORM, [0.0f32, 0.0, 1.0, 1.0], [0u8, 0, 255, 255], 0u64, [1.0f32, 0.5, 0.0, 1.0].map(f32::to_bits), [255u8, 128, 0, 255]),
+        // 0.5 in linear light is 188 of 255 as sRGB; alpha is not encoded.
+        (RGBA8_UNORM_SRGB, [0.0, 0.0, 0.0, 1.0], [0, 0, 0, 255], 0, [0.5f32, 0.5, 0.5, 0.5].map(f32::to_bits), [188, 188, 188, 128]),
+        (RGBA8_UINT, [9.0, 8.0, 7.0, 6.0], [9, 8, 7, 6], 1, [1, 2, 3, 4], [1, 2, 3, 4]),
+    ];
+    for (format, whole, whole_bytes, kind, words, rect_bytes) in cases {
+        // Shader read and render target, no shader write; shared, so the CPU reads it back.
+        let target = m
+            .texture(TextureArgs { kind: 2, format, width: 64, height: 64, usage: 1 | 4, storage: 0, ..Default::default() })
+            .expect("target");
+        let mut s = Stream::default();
+        let attachment = stream::Attachment { texture: target.handle, load: 1, ..Default::default() };
+        s.pass(&[(attachment, whole)], None, None, (64, 64), 1, 1);
+        s.end_pass();
+        s.clear_rect(target.handle, (0, 0, 1), kind, [x as u32, y as u32, w as u32, h as u32], words);
+        // One that reaches past the target is cut to it; one outside it clears nothing.
+        s.clear_rect(target.handle, (0, 0, 1), kind, [60, 60, 100, 100], words);
+        s.clear_rect(target.handle, (0, 0, 1), kind, [64, 0, 8, 8], words);
+        let serial = m.submit(&mut s).unwrap_or_else(|bad| panic!("format {format}: the stream stopped at word {bad}"));
+        assert!(m.wait(serial, Duration::from_secs(5)) >= serial, "the GPU did not finish");
+        assert_eq!(m.errors(), 0, "a command buffer ended in an error");
+        let mut pixels = vec![0u8; 64 * 64 * 4];
+        m.texture_region(target.handle, false, (64, 64), pixels.as_mut_ptr(), 256);
+        let mut wrong = Vec::new();
+        for (i, p) in pixels.chunks(4).enumerate() {
+            let (px, py) = (i % 64, i / 64);
+            let inside = (px >= x && px < x + w && py >= y && py < y + h) || (px >= 60 && py >= 60);
+            let want = if inside { rect_bytes } else { whole_bytes };
+            if p.iter().zip(want).any(|(&a, b)| a.abs_diff(b) > 1) && wrong.len() < 4 {
+                wrong.push((px, py, [p[0], p[1], p[2], p[3]], want));
+            }
+        }
+        assert!(wrong.is_empty(), "format {format}: (x, y, read, wanted) {wrong:?}");
+        m.release(target.handle);
     }
 }
 
@@ -1254,6 +1318,27 @@ fn wait_for_word(at: u64, value: u64) {
         assert!(start.elapsed() < Duration::from_secs(5), "the held work's write never landed");
         std::thread::sleep(Duration::from_millis(1));
     }
+}
+
+#[test]
+fn queued_recording_keeps_its_fill_and_copy_until_completion() {
+    let Some(metal) = bridge("queued_recording_keeps_its_fill_and_copy_until_completion") else { return };
+    let memory = Memory::new(1 << 20);
+    let completion = Memory::new(1 << 16);
+    let done = completion.at as u64;
+    let buffer = metal.wrap(memory.at, memory.len).expect("wrap");
+    let mut segment = held_segment(Vec::new(), done, 1);
+    let stream = &mut std::sync::Arc::get_mut(&mut segment).unwrap().stream;
+    for block in 0..16 {
+        stream.fill(buffer.handle, block * 256, 256, 0x5a);
+    }
+    stream.barrier();
+    stream.copy((buffer.handle, 0), (buffer.handle, 65536), 4096);
+    stream.sealed();
+    queue::hold(memory.at as usize, segment);
+    wait_for_word(done, 1);
+    assert!(memory.bytes()[65536..69632].iter().all(|&byte| byte == 0x5a));
+    metal.release(buffer.handle);
 }
 
 #[test]
@@ -2898,6 +2983,22 @@ fn a_refit_moves_the_hits_a_compacted_copy_traces_the_same_and_an_end_in_flight_
     let whole = run(&mut s);
     assert!(near(whole, 65536 / 4), "the unit square: {whole} hits");
     let first = rt::structure(bottom).expect("the bottom level").object.handle;
+    // A matching instance count can reuse the sizes, but must still upload
+    // a changed transform. Then grow the instance list and restore the first
+    // square at a different index, with a masked-out instance between them.
+    let mut shifted = over(top, bottom);
+    shifted.instances[0][3] = 3.0f32.to_bits();
+    let outside = shifted.instances[0];
+    kept.extend(rt::record_jobs(m, &mut s, vec![shifted], false));
+    trace(&mut s, top);
+    assert_eq!(run(&mut s), 0, "the translated square is outside the view");
+    let mut grown = over(top, bottom);
+    grown.instances.insert(0, [0; 16]);
+    grown.instances.insert(0, outside);
+    grown.count = 3;
+    kept.extend(rt::record_jobs(m, &mut s, vec![grown], false));
+    trace(&mut s, top);
+    assert_eq!(run(&mut s), whole, "the third instance is the original square");
     // The vertices move (the square is now half as wide): an update is a refit of the same object.
     place(0.5);
     let (more, _pins) = memory::collecting(|| {

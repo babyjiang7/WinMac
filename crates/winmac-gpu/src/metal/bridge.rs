@@ -19,7 +19,7 @@ use windows_sys::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress
 
 /// The library's version of the entries, structs and stream commands;
 /// raised with any change (tools/macos/metal-bridge.sh has the same).
-pub(crate) const ABI: u64 = 28;
+pub(crate) const ABI: u64 = 31;
 
 /// The library's entries, by their index in `__wine_unix_call_funcs`.
 #[derive(Clone, Copy, Debug)]
@@ -246,6 +246,9 @@ pub(crate) struct InitArgs {
     pub(crate) max_samplers: u64,
     pub(crate) name: [u8; 64],
     pub(crate) err: [u8; 128],
+    /// The folder for the library's shader cache, a POSIX path ending in
+    /// NUL (empty: none, unless the environment names one).
+    pub(crate) cache: [u8; 512],
 }
 
 #[repr(C)]
@@ -299,9 +302,13 @@ pub(crate) struct ReleaseArgs {
     pub(crate) handle: u64,
 }
 
+/// Set in a pipeline's `kind`: its programs come from the library's IR cache
+/// only; `ok` 2 when one is not there.
+pub(crate) const ONLY_CACHED: u64 = 1 << 32;
+
 #[repr(C)]
 pub(crate) struct PipelineArgs {
-    /// 0: compute.
+    /// 0: compute; with [`ONLY_CACHED`].
     pub(crate) kind: u64,
     pub(crate) dxil: u64,
     pub(crate) len: u64,
