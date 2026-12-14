@@ -76,6 +76,21 @@ middle = "2026-12-14T12:00:05Z" + summary.format(101,40)
 end = "2026-12-14T12:00:10Z" + summary.format(102,50)
 old = pace["parse"]([before, middle, end])
 assert pace["analyze"](old,100,102)["detail"] is None
+assert "submission" not in pace["analyze"](old,100,102)
+flow = pace["parse"]([before, middle, end,
+    " INFO texture sweep frame=100 candidates=250 fixed=true over=0 sweep_us=1000",
+    " INFO texture sweep frame=101 candidates=0 fixed=false over=0 sweep_us=112",
+    " INFO queue: flow936 101 1 2 88001 1 10 15 50 52 80 110",
+    " INFO queue: flow936 102 0 1 10 0 50 60 55 72 80 110",
+    " INFO metal queue timing frame=102 combined=1 words=10 requested=1 queued=2 picked=5 released=8 entered=11 returned=25"])
+span = pace["analyze"](flow,100,102)
+sweep = span["texture_sweep"]
+assert sweep["empty"] == 1 and sweep["sweep_us"]["maximum"] == 112
+stats = span["submission"]
+assert stats["batches"] == 2 and stats["invalid"] == stats["wide"] == stats["detached"] == 1
+assert stats["merged_held_us"]["median"] == 2 and stats["queue_us"]["maximum"] == 35
+assert stats["bridge_us"]["median"] == 22 and stats["prepare_us"]["maximum"] == 30
+assert pace["analyze"](flow,101,102)["submission"]["enqueue_us"]["maximum"] == 1
 lines.extend([before, middle, end, "metal hitch: frame=101 ms=50 submit_ms=12 pso_us=1100",
               "2026-12-14T12:00:08Z shader translated hash=12ab cached=false ms=5000",
               "2026-12-14T12:00:11Z shader translated hash=cd34 cached=false ms=5000"])

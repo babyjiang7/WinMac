@@ -32,12 +32,24 @@ def distribution(values):
 
 def parse(lines):
     summaries, cold, displays = [], [], []
+    submissions, sweeps = [], []
     ticks, hitches = {}, {}
     transfer = None
     verified = translated = 0
     for line in lines:
         line = re.sub(r"\x1b\[[0-9;]*m", "", line)
-        if "metal frame summary" in line:
+        if "texture sweep" in line and "sweep_us=" in line:
+            sweeps.append(numbers(line))
+        elif "metal queue timing" in line:
+            row = numbers(line)
+            submissions.append((row["frame"], 0, row["combined"], row["words"],
+                                row["requested"], row["queued"], row["picked"],
+                                row["released"], row["entered"], row["returned"]))
+        elif " flow936 " in line:
+            fields = line.split(" flow936 ", 1)[1].split()
+            if len(fields) == 11 and all(field.isdigit() for field in fields):
+                submissions.append(tuple(map(int, fields[:4] + fields[5:])))
+        elif "metal frame summary" in line:
             row = numbers(line)
             row["end"] = stamp(line)
             if summaries and (row["frame"] <= summaries[-1]["frame"] or row["end"] <= summaries[-1]["end"]):
@@ -72,7 +84,26 @@ def parse(lines):
             target[row["frame"]] = row
     if len(summaries) < 2:
         raise ValueError("Need two or more complete frame summaries")
-    return summaries, cold, displays, ticks, hitches, verified, translated
+    return summaries, cold, displays, ticks, hitches, verified, translated, submissions, sweeps
+
+
+def queue_metrics(submissions, start, end):
+    rows = []
+    invalid = 0
+    for frame, detached, count, size, requested, queued, picked, released, entered, returned in submissions:
+        if not start < frame <= end:
+            continue
+        if not (count > 0 and size > 0 and 0 < requested <= queued <= picked <= released <= entered <= returned):
+            invalid += 1
+            continue
+        rows.append(dict(detached=detached, count=count, words=size, enqueue_us=queued-requested,
+                         queue_us=picked-queued, held_us=released-picked, prepare_us=entered-picked,
+                         bridge_us=returned-entered))
+    return dict(batches=len(rows), invalid=invalid, detached=sum(row["detached"] for row in rows),
+                wide=sum(row["words"] > 56000 for row in rows),
+                merged_held_us=distribution(row["held_us"] for row in rows if row["count"] > 1),
+                **{key: distribution(row[key] for row in rows)
+                   for key in ("enqueue_us", "queue_us", "held_us", "prepare_us", "bridge_us")})
 
 
 def detail(start, end, ticks, hitches, displays):
@@ -109,7 +140,7 @@ def detail(start, end, ticks, hitches, displays):
 
 
 def analyze(data, start, end):
-    summaries, cold, displays, ticks, hitches, _, _ = data
+    summaries, cold, displays, ticks, hitches, _, _, submissions, sweeps = data
     selected = [row for row in summaries if start <= row["frame"] <= end]
     if len(selected) < 2 or selected[0]["frame"] != start or selected[-1]["frame"] != end:
         raise ValueError("Span endpoints must be increasing summary frame numbers")
@@ -128,7 +159,13 @@ def analyze(data, start, end):
     for begin, finish in active:
         union += max(0, (finish-max(cursor, begin)).total_seconds())
         cursor = max(cursor, finish)
-    return dict(start=utc(first), end=utc(last), frames=frames, seconds=seconds,
+    extras = {"submission": queue_metrics(submissions, start, end)} if submissions else {}
+    if sweeps:
+        events = [row for row in sweeps if start < row["frame"] <= end]
+        extras["texture_sweep"] = dict(sweep_us=distribution(row["sweep_us"] for row in events),
+                                       candidates=distribution(row["candidates"] for row in events),
+                                       empty=sum(row["candidates"] == 0 for row in events))
+    return dict(**extras, start=utc(first), end=utc(last), frames=frames, seconds=seconds,
                 fps=frames/seconds, mean_ms=1000*seconds/frames, weighted=averages,
                 worst_ms=max(row["worst_ms"] for row in selected[1:]),
                 skips=sum(row["skipped"] for row in selected[1:]),
@@ -140,7 +177,7 @@ def analyze(data, start, end):
 
 
 def report(data, spans):
-    summaries, cold, _, ticks, hitches, verified, translated = data
+    summaries, cold, _, ticks, hitches, verified, translated, _, _ = data
     if not spans:
         spans = [(summaries[0]["frame"], summaries[-1]["frame"])]
     return dict(summary_count=len(summaries), verified_frames=verified, ticks=len(ticks),
