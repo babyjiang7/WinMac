@@ -7759,9 +7759,8 @@ static NSUInteger heap_search_start(HeapSearch hint, MTLSizeAndAlign layout, NSU
     return hint.index;
 }
 
-static id<MTLTexture> alloc_private_texture(MTLTextureDescriptor *d)
+static id<MTLTexture> alloc_private_texture(MTLTextureDescriptor *d, MTLSizeAndAlign sa)
 {
-    MTLSizeAndAlign sa = [device heapTextureSizeAndAlignWithDescriptor:d];
     if (sa.size == 0 || sa.size > TEX_HEAP_MAX_ALLOC) return nil;
     int is_rt = (d.usage & MTLTextureUsageRenderTarget) != 0;
     int search = !is_rt && heap_search_enabled();
@@ -7905,6 +7904,25 @@ static NTSTATUS placed(void *p)
 // MTLStorageMode values; `resource_id` is its gpuResourceID for heap entries.
 struct texture_args { u64 type, format, width, height, depth, layers, levels, samples, usage, storage, ok, handle, resource_id; };
 
+static MTLSizeAndAlign heap_texture_layout(MTLTextureDescriptor *descriptor, const struct texture_args *args)
+{
+    static dispatch_once_t once;
+    static int enabled;
+    dispatch_once(&once, ^{
+        const char *value = getenv("WINMAC_METAL_TEX_LAYOUT_CACHE");
+        enabled = value && !strcmp(value, "1");
+    });
+    if (!enabled || (args->usage & MTLTextureUsageRenderTarget))
+        return [device heapTextureSizeAndAlignWithDescriptor:descriptor];
+    enum { key_bytes = __builtin_offsetof(struct texture_args, ok) };
+    static _Thread_local unsigned char key[key_bytes];
+    static _Thread_local MTLSizeAndAlign layout;
+    if (layout.size && layout.align && !memcmp(key, args, key_bytes)) return layout;
+    layout = [device heapTextureSizeAndAlignWithDescriptor:descriptor];
+    memcpy(key, args, key_bytes);
+    return layout;
+}
+
 static NTSTATUS make_texture(void *p)
 {
     struct texture_args *a = p;
@@ -7925,7 +7943,7 @@ static NTSTATUS make_texture(void *p)
         id<MTLTexture> t = nil;
         int pooled = 0;
         if (a->storage == MTLStorageModePrivate) {
-            t = alloc_private_texture(d);
+            t = alloc_private_texture(d, heap_texture_layout(d, a));
             pooled = (t != nil);
         }
         if (!t) t = [device newTextureWithDescriptor:d];

@@ -217,8 +217,8 @@ repeated checks of full heaps during bursts of similar allocations. It stores
 an index under the texture heap lock. The search wraps around to check all
 remaining heaps before growing the pool. A release of a heap-backed resource
 or a change in pool count resets the starting position on the next search.
-Render targets still use the oldest heap first. The bridge queries Metal for
-size and alignment on every allocation in both modes.
+Render targets still use the oldest heap first. By default the bridge queries
+Metal for size and alignment on every allocation in both modes.
 
 After rebuilding the bridge, run the validation and timing tests separately.
 
@@ -237,6 +237,25 @@ and pool capacity in bytes after release. CPU time includes clock sampling
 overhead and has microsecond resolution. Each process then checks partial
 release and refill as well as concurrent mixed-size allocations. These
 synthetic workloads do not measure game frame rate.
+
+### Texture layout cache
+
+`WINMAC_METAL_TEX_LAYOUT_CACHE=1` can be used independently of the heap
+search hint. Each thread keeps one size and alignment pair keyed by the
+ten texture inputs. Outputs are ignored. Zero size or alignment forces
+another query. The cache holds no Metal objects.
+
+```sh
+bash tools/macos/tests/heap-layout.sh
+MTL_DEBUG_LAYER=1 bash tools/macos/tests/heap-search.sh --layout 3
+bash tools/macos/tests/heap-search.sh --layout 300
+```
+
+The first test uses a counting stub to check cache hits, input changes,
+thread isolation, render-target bypass and retries. `--layout` enables
+the search hint in both groups and varies only the layout cache. The
+first output column is then the cache flag. Without `--layout` the script
+disables caching and compares search modes as before.
 
 ---
 
@@ -266,6 +285,7 @@ synthetic workloads do not measure game frame rate.
 | `WINMAC_METAL_FPS_OVERLAY` | on | `0` hides the counter; `WINMAC_METAL_HUD_SCALE=1..6` sizes it |
 | `WINMAC_METAL_NO_APP_NAP` | `1` | Keeps macOS App Nap away from the game's process only |
 | `WINMAC_METAL_CPU_TIMES` | unset | Set to `1` for five-second bridge reports. GPU intervals include MetalFX and presentation. “Before commit” is the part of idle time before the CPU submitted the next buffer. Pacing and loading can contribute. Scratch savings count cumulative requests, not resident memory. Unset to disable. |
+| `WINMAC_METAL_TEX_LAYOUT_CACHE` | off | `1` reuses the last Metal heap size and alignment query per thread for matching private streaming texture inputs. Render targets and explicit placement bypass the cache. Each request still creates a new texture. |
 | `WINMAC_METAL_BUFFER_CACHE` | `1` | Keeps buffer view entries per recording thread while nothing moves; `0` off |
 | `WINMAC_METAL_SYNC_SCRATCH` | off | `1` reuses empty descriptor vectors on each recording thread, up to 640 KiB per thread |
 | `WINMAC_PACKET_REUSE` | off | `1` borrows large single Metal command segments and defers assembly of multi-segment batches to the submit thread. Single segments up to 640 bytes keep the copy path. Retains up to 1 MiB of scratch space. |
