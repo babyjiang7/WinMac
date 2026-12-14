@@ -234,6 +234,44 @@ transfer and release times in ns, extra pool bytes after release and bytes
 pruned during that batch. Summed pruning measures repeated reclamation.
 It does not measure physical memory savings or frame rate.
 
+### Adaptive streaming heap budget
+
+`WINMAC_METAL_ADAPTIVE_TEX_HEAPS=1` is experimental and off by default.
+It requires `WINMAC_METAL_REUSE_TEX_HEAPS=1`, `WINMAC_METAL_COMPLETION_EARLY=0`
+and `WINMAC_METAL_COMPLETION_SPIN` unset. Leave reuse enabled and unset
+the adaptive switch to return to the fixed policy.
+
+The bridge subtracts current device allocations from the lowest available
+limit among the governor target, `WINMAC_METAL_BUDGET_GB` and 15/16 of the
+device's recommended working set. It caches the recommendation for about
+one second. As headroom falls below 384, 128 and 64 MiB, the spare capacity
+limit drops from 64 to 32, 16 and finally 0 MiB. As headroom recovers, it
+returns to 16, 32 and 64 MiB at 96, 160 and 448 MiB respectively.
+
+Only whole empty streaming heaps count. The first `WINMAC_METAL_KEEP_HEAPS`
+value caps their number (four by default in adaptive mode). With 16 MiB
+heaps this can retain 32 MiB more than fixed reuse. No heaps are allocated
+in advance. Render targets, buffers and live textures keep their existing
+policy. Exceeding the explicit budget or governor target still clears all
+empty heaps on pruning.
+
+```sh
+bash tools/macos/tests/heap-budget.sh
+MTL_DEBUG_LAYER=1 bash tools/macos/tests/heap-stream.sh --budget 1
+bash tools/macos/tests/heap-stream.sh --budget 30
+```
+
+The first test checks thresholds and overrides without a GPU. The second
+script compares fixed and adaptive reuse in the same process order as above.
+Each process holds 16 large textures and cycles through nine governor targets
+with four batches of 768 temporary textures per target. The first cycle is
+warmup. The test simulates changing headroom within the process. It checks
+the first row of every temporary texture and rechecks the long-lived ones
+after each phase. In budget mode the first output column selects adaptive
+reuse, the third gives requested headroom in MiB (zero forces pruning), and
+the last adds device allocation in bytes before release. Release timing
+includes the budget queries.
+
 ---
 
 ## 6. Picture and speed
