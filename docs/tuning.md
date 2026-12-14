@@ -290,6 +290,39 @@ bash tools/macos/tests/heap-search.sh --trace 300 >target/batches.txt 2>target/h
 The first stdout column selects tracing. Each `verified trace=` line ends
 one process in the combined stderr log. Group records by process and thread.
 
+### Texture transfer timings
+
+`WINMAC_METAL_TRANSFER_TRACE=1` writes a CPU and GPU record for each
+submission containing texture uploads, downloads or texture-to-texture
+copies. It defaults to off. Match `winmac_metal: transfer` records by
+process and serial in either order. `other` counts all other packets.
+
+CPU times are elapsed nanoseconds. `lock_ns` covers submit lock acquisition,
+`setup_ns` includes the stream scan and scratch setup, `encode_ns` includes
+closing encoders, and `residency_ns` covers the final residency flush.
+`finish_ns` includes event and handler setup. `commit_ns` times the final
+commit call. Together they sum to `total_ns`. Logging can delay submission
+and completion, so keep tracing off for normal timing runs.
+
+For GPU records with `valid=1`, subtract `submitted_ns` (sampled just before
+registering the completion handler) from `begin_ns` for start delay. This
+includes CPU work before commit. `end_ns - begin_ns` measures GPU execution
+and `callback_ns - end_ns` measures delay to the handler. CPU and GPU times
+overlap. In mixed streams the CPU record covers the submission and GPU times
+cover the final command buffer, including any unrelated work in it.
+
+```sh
+bash tools/macos/tests/heap-search.sh --transfer 300 >target/batches.txt 2>target/transfer.log
+python3 tools/macos/tests/transfer-trace.py target/transfer.log
+```
+
+`--transfer` varies transfer tracing with search and layout caching on and
+heap tracing off. The first stdout column is the transfer trace flag.
+The checker expects a complete eight-process test log. It checks serials,
+packet counts and timestamps, then reports microseconds for traced batches
+of 768 uploads and 768 downloads. It excludes warmups, fragmentation checks
+and mixed-size checks. Compare batch times in stdout to assess overhead.
+
 ---
 
 ## 6. Picture and speed

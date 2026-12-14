@@ -5638,14 +5638,52 @@ static inline void bind_compute_args(id<MTLComputeCommandEncoder> encoder, const
     }
 }
 
+static int transfer_trace_enabled(void)
+{
+    static dispatch_once_t once;
+    static int enabled;
+    dispatch_once(&once, ^{
+        const char *value = getenv("WINMAC_METAL_TRANSFER_TRACE");
+        enabled = value && !strcmp(value, "1");
+    });
+    return enabled;
+}
+
+typedef struct {
+    u64 start, locked, encoding, encoded, resident, commit;
+    u64 uploads, downloads, copies, other;
+} TransferTiming;
+
+static void transfer_cpu(TransferTiming timing, u64 serial, u64 end)
+{
+    fprintf(stderr, "winmac_metal: transfer cpu serial=%llu uploads=%llu downloads=%llu copies=%llu other=%llu"
+            " lock_ns=%llu setup_ns=%llu encode_ns=%llu residency_ns=%llu finish_ns=%llu commit_ns=%llu total_ns=%llu\n",
+            serial, timing.uploads, timing.downloads, timing.copies, timing.other,
+            timing.locked - timing.start, timing.encoding - timing.locked, timing.encoded - timing.encoding,
+            timing.resident - timing.encoded, timing.commit - timing.resident, end - timing.commit, end - timing.start);
+}
+
+static void transfer_gpu(u64 serial, u64 submitted, id<MTLCommandBuffer> done)
+{
+    u64 callback = now_ns();
+    u64 begin = (u64)(done.GPUStartTime * 1e9), end = (u64)(done.GPUEndTime * 1e9);
+    int valid = done.status == MTLCommandBufferStatusCompleted && submitted <= begin && begin <= end && end <= callback;
+    fprintf(stderr, "winmac_metal: transfer gpu serial=%llu valid=%d submitted_ns=%llu begin_ns=%llu end_ns=%llu callback_ns=%llu\n",
+            serial, valid, submitted, begin, end, callback);
+}
+
 static NTSTATUS submit(void *p)
 {
     struct submit_args *a = p;
     @autoreleasepool {
         const u64 *w = (const u64 *)(uintptr_t)a->stream;
+        int trace_transfer = transfer_trace_enabled();
+        TransferTiming timing = {0};
+        if (trace_transfer) timing.start = now_ns();
         // Encoded and committed under the submit lock, in one piece: fence
         // waits are ordered as encoded (see `present`).
         pthread_mutex_lock(&submit_lock);
+        if (trace_transfer) timing.locked = now_ns();
         id<MTLCommandBuffer> commands = nil;
         // WINMAC_METAL_ERROR_ENCODERS: the encoders' states kept for an error, and what is noted for a labelled one.
         NSMutableDictionary<NSString *, NSMutableString *> *enc_notes = nil;
@@ -5839,6 +5877,12 @@ static NTSTATUS submit(void *p)
         for (u64 i = 0; i < a->words;) {
             u64 h = w[i], k = h & 0xffff, l = (h >> 16) & 0xffff;
             if (!l || l > a->words - i) break;
+            if (trace_transfer) {
+                if (k == K_UPLOAD) timing.uploads++;
+                else if (k == K_DOWNLOAD) timing.downloads++;
+                else if (k == K_COPY_TEXTURE) timing.copies++;
+                else timing.other++;
+            }
             if (k == K_DISPATCH && l == 12) {
                 tlab_bytes += (w[i + 5] + 15) & ~15ull;
             } else if (k == K_ARGS && l == 6) {
@@ -5957,6 +6001,8 @@ static NTSTATUS submit(void *p)
         const u64 *cur_begin = NULL, *prev_begin = NULL;
         const u64 *depth_gather = NULL;
         int adj = 0, adj_bar = 0;
+        trace_transfer = timing.uploads || timing.downloads || timing.copies;
+        if (trace_transfer) timing.encoding = now_ns();
         while (at < a->words) {
             u64 header = w[at];
             u64 kind = header & 0xffff, len = (header >> 16) & 0xffff;
@@ -7548,6 +7594,7 @@ static NTSTATUS submit(void *p)
             pthread_mutex_unlock(&submit_lock);
             return 0;
         }
+        if (trace_transfer) timing.encoded = now_ns();
         os_unfair_lock_lock(&residency_lock);
         drain_pending_residency();
         if (residency_dirty) {
@@ -7560,6 +7607,7 @@ static NTSTATUS submit(void *p)
             commit_took(began, "submit");
         }
         os_unfair_lock_unlock(&residency_lock);
+        if (trace_transfer) timing.resident = now_ns();
         u64 serial = ++last_serial;
         if (scratch_slot >= 0) scratch_serial[scratch_slot] = serial;
         if (tlab_slot >= 0) tlab_serial[tlab_slot] = serial;
@@ -7577,7 +7625,9 @@ static NTSTATUS submit(void *p)
         static int cb_log = -1;
         if (cb_log < 0) cb_log = commit_lines_on() && getenv("WINMAC_METAL_COMMIT_LOG") != NULL;
         double cb_log_at = cb_log ? tl_now() : 0;
+        u64 transfer_start = trace_transfer ? now_ns() : 0;
         [commands addCompletedHandler:^(id<MTLCommandBuffer> done) {
+            if (transfer_start) transfer_gpu(serial, transfer_start, done);
             atomic_fetch_sub(&cb_inflight, 1); atomic_store(&cb_last_done_ns, now_ns());
             // WINMAC_METAL_COMMIT_LOG=1: each submission's times (handed over, kernel start and end, GPU start and end,
             // this handler), in ms of the clock the commits' lines end with.
@@ -7613,8 +7663,11 @@ static NTSTATUS submit(void *p)
             while (seen < serial && !atomic_compare_exchange_weak(completion_word, &seen, serial)) {}
         }];
         atomic_fetch_add(&cb_inflight, 1); atomic_store(&cb_last_commit_ns, now_ns());
+        if (trace_transfer) timing.commit = now_ns();
         commit_timed(commands);
+        u64 transfer_end = trace_transfer ? now_ns() : 0;
         pthread_mutex_unlock(&submit_lock);
+        if (trace_transfer) transfer_cpu(timing, serial, transfer_end);
         a->serial = serial;
         a->ok = 1;
     }
