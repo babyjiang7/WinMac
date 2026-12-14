@@ -2,13 +2,17 @@
 set -euo pipefail
 root=$(cd "$(dirname "$0")/../../.." && pwd)
 layout=0
+trace=0
 if [[ ${1:-} == --layout ]]; then
     layout=1
+    shift
+elif [[ ${1:-} == --trace ]]; then
+    trace=1
     shift
 fi
 rounds=${1-10}
 if [[ $# -gt 1 || ! $rounds =~ ^([1-9][0-9]{0,2}|1000)$ ]]; then
-    echo 'Usage: heap-search.sh [--layout] [rounds from 1 to 1000]' >&2
+    echo 'Usage: heap-search.sh [--layout | --trace] [rounds from 1 to 1000]' >&2
     exit 2
 fi
 work=$(mktemp -d "${TMPDIR:-/tmp}/heap-search.XXXXXX")
@@ -143,9 +147,10 @@ int main(int argc,char **argv) {
         id<MTLBuffer> result=[device newBufferWithLength:maximum*stride options:MTLResourceStorageModeShared];
         assert(source && result);
         const char *cache=getenv("WINMAC_METAL_TEX_LAYOUT_CACHE");
+        const char *trace=getenv("WINMAC_METAL_TEX_HEAP_TRACE");
         const char *search=getenv("WINMAC_METAL_TEX_HEAP_SEARCH");
-        assert(search && (!cache || !strcmp(search,"1")));
-        unsigned rounds=atoi(argv[2]), enabled=atoi(cache ? cache : search);
+        assert(search && (!(cache || trace) || !strcmp(search,"1")));
+        unsigned rounds=atoi(argv[2]), enabled=atoi(trace ? trace : cache ? cache : search);
         u64 pinned[16], handles[maximum];
         for (unsigned index=0;index<16;index++) pinned[index]=texture(2048);
         transfer(pinned,16,777,source,result,0);
@@ -172,7 +177,7 @@ int main(int argc,char **argv) {
         fragmented_test(source,result);
         memory(0);
         mixed_test(source,result);
-        fprintf(stderr,"verified %s=%u rounds=%u errors=0 remaining=0\n",cache ? "cache" : "search",enabled,rounds);
+        fprintf(stderr,"verified %s=%u rounds=%u errors=0 remaining=0\n",trace ? "trace" : cache ? "cache" : "search",enabled,rounds);
     }
 }
 OBJC
@@ -182,9 +187,11 @@ export WINMAC_METAL_COMPLETION_EARLY=0 WINMAC_METAL_RESIDENCY_DETACH=1
 unset WINMAC_METAL_COMPLETION_SPIN
 export WINMAC_METAL_TEX_HEAP_MB=16 WINMAC_METAL_KEEP_HEAPS=2,1,2 WINMAC_METAL_BUDGET_GB=0
 binary="$root/target/metal/x86_64-unix/winmac_metal.so"
-unset WINMAC_METAL_TEX_LAYOUT_CACHE
+unset WINMAC_METAL_TEX_LAYOUT_CACHE WINMAC_METAL_TEX_HEAP_TRACE
 for mode in 0 1 1 0 1 0 0 1; do
-    if (( layout )); then
+    if (( trace )); then
+        WINMAC_METAL_TEX_HEAP_SEARCH=1 WINMAC_METAL_TEX_LAYOUT_CACHE=1 WINMAC_METAL_TEX_HEAP_TRACE="$mode" "$work/check" "$binary" "$rounds"
+    elif (( layout )); then
         WINMAC_METAL_TEX_HEAP_SEARCH=1 WINMAC_METAL_TEX_LAYOUT_CACHE="$mode" "$work/check" "$binary" "$rounds"
     else
         WINMAC_METAL_TEX_HEAP_SEARCH="$mode" "$work/check" "$binary" "$rounds"

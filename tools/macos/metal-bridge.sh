@@ -7759,12 +7759,59 @@ static NSUInteger heap_search_start(HeapSearch hint, MTLSizeAndAlign layout, NSU
     return hint.index;
 }
 
-static id<MTLTexture> alloc_private_texture(MTLTextureDescriptor *d, MTLSizeAndAlign sa)
+static int heap_trace_enabled(void)
+{
+    static dispatch_once_t once;
+    static int enabled;
+    dispatch_once(&once, ^{
+        const char *value = getenv("WINMAC_METAL_TEX_HEAP_TRACE");
+        enabled = value && !strcmp(value, "1");
+    });
+    return enabled;
+}
+
+typedef struct heap_timing {
+    u64 probes, layout, lock, search, texture, prune, heap, resident, total;
+} HeapTiming;
+
+static void heap_trace_line(const char *kind, u64 sequence, HeapTiming sample)
+{
+    fprintf(stderr, "winmac_metal: tex_heap %s thread=%u call=%llu probes=%llu layout_ns=%llu lock_ns=%llu"
+            " search_ns=%llu texture_ns=%llu prune_ns=%llu heap_ns=%llu resident_ns=%llu total_ns=%llu\n",
+            kind, pthread_mach_thread_np(pthread_self()), sequence, sample.probes, sample.layout,
+            sample.lock, sample.search, sample.texture, sample.prune, sample.heap, sample.resident, sample.total);
+}
+
+static void heap_trace_record(HeapTiming sample)
+{
+    static _Thread_local HeapTiming window;
+    static _Thread_local u64 sequence;
+    sample.search = sample.total - sample.layout - sample.lock - sample.texture - sample.prune - sample.heap - sample.resident;
+    window.probes += sample.probes;
+    window.layout += sample.layout;
+    window.lock += sample.lock;
+    window.search += sample.search;
+    window.texture += sample.texture;
+    window.prune += sample.prune;
+    window.heap += sample.heap;
+    window.resident += sample.resident;
+    window.total += sample.total;
+    if (++sequence % 4096 == 0) {
+        heap_trace_line("window", sequence, window);
+        window = (HeapTiming){0};
+    }
+    if (sample.total >= 1000000) heap_trace_line("slow", sequence, sample);
+}
+
+static id<MTLTexture> alloc_private_texture(MTLTextureDescriptor *d, MTLSizeAndAlign sa, u64 start, u64 layout_end)
 {
     if (sa.size == 0 || sa.size > TEX_HEAP_MAX_ALLOC) return nil;
     int is_rt = (d.usage & MTLTextureUsageRenderTarget) != 0;
     int search = !is_rt && heap_search_enabled();
+    HeapTiming timing = {0};
+    u64 asked = start ? now_ns() : 0;
     os_unfair_lock_lock(&tex_heap_lock);
+    if (start) timing.lock = now_ns() - asked;
     if (!tex_heaps) tex_heaps = [NSMutableArray new];
     if (!rt_heaps) rt_heaps = [NSMutableArray new];
     NSMutableArray<id<MTLHeap>> *pool = is_rt ? rt_heaps : tex_heaps;
@@ -7774,16 +7821,21 @@ static id<MTLTexture> alloc_private_texture(MTLTextureDescriptor *d, MTLSizeAndA
     static HeapSearch hint;
     u64 releases = search ? atomic_load_explicit(&heap_releases, memory_order_relaxed) : 0;
     NSUInteger index = search ? heap_search_start(hint, sa, count, releases) : 0;
-    for (NSUInteger probes = 0; probes < count; probes++) {
+    while (timing.probes < count) {
+        timing.probes++;
         id<MTLHeap> h = pool[index];
         if ([h maxAvailableSizeWithAlignment:sa.align] >= sa.size) {
+            u64 began = start ? now_ns() : 0;
             t = [h newTextureWithDescriptor:d];
+            if (start) timing.texture += now_ns() - began;
             if (t) break;
         }
         if (++index == count) index = 0;
     }
     if (!t) {
+        u64 began = start ? now_ns() : 0;
         { NSUInteger kp[3]; keep_heaps(kp); prune_heap_pool_locked(pool, is_rt ? kp[1] : kp[0]); }
+        u64 pruned = start ? now_ns() : 0;
         MTLHeapDescriptor *hd = [MTLHeapDescriptor new];
         hd.type = MTLHeapTypeAutomatic;
         hd.storageMode = MTLStorageModePrivate;
@@ -7791,15 +7843,26 @@ static id<MTLTexture> alloc_private_texture(MTLTextureDescriptor *d, MTLSizeAndA
         hd.hazardTrackingMode = MTLHazardTrackingModeUntracked;
         hd.size = sa.size > heap_bytes ? sa.size : heap_bytes;
         id<MTLHeap> h = [device newHeapWithDescriptor:hd];
+        u64 created = start ? now_ns() : 0;
+        timing.prune = pruned - began;
+        timing.heap = created - pruned;
         if (h) {
             make_resident(h);
             index = pool.count;
             [pool addObject:h];
+            u64 added = start ? now_ns() : 0;
+            timing.resident = added - created;
             t = [h newTextureWithDescriptor:d];
+            if (start) timing.texture += now_ns() - added;
         }
     }
     if (search) hint = (HeapSearch){sa, releases, pool.count, t ? index : 0};
     os_unfair_lock_unlock(&tex_heap_lock);
+    if (start) {
+        timing.total = now_ns() - start;
+        timing.layout = layout_end - start;
+        heap_trace_record(timing);
+    }
     return t;
 }
 
@@ -7943,7 +8006,9 @@ static NTSTATUS make_texture(void *p)
         id<MTLTexture> t = nil;
         int pooled = 0;
         if (a->storage == MTLStorageModePrivate) {
-            t = alloc_private_texture(d, heap_texture_layout(d, a));
+            u64 start = heap_trace_enabled() && !(a->usage & MTLTextureUsageRenderTarget) ? now_ns() : 0;
+            MTLSizeAndAlign layout = heap_texture_layout(d, a);
+            t = alloc_private_texture(d, layout, start, start ? now_ns() : 0);
             pooled = (t != nil);
         }
         if (!t) t = [device newTextureWithDescriptor:d];

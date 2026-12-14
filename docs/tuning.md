@@ -254,8 +254,41 @@ bash tools/macos/tests/heap-search.sh --layout 300
 The first test uses a counting stub to check cache hits, input changes,
 thread isolation, render-target bypass and retries. `--layout` enables
 the search hint in both groups and varies only the layout cache. The
-first output column is then the cache flag. Without `--layout` the script
-disables caching and compares search modes as before.
+first output column is then the cache flag. With no mode flag the script
+disables caching and tracing and compares search modes as before.
+
+### Streaming texture heap timings
+
+`WINMAC_METAL_TEX_HEAP_TRACE=1` enables per-thread CPU-side elapsed timings
+for private streaming texture heap attempts. It defaults to off. Render
+targets, explicit placement and requests rejected before heap search are
+excluded. A failed heap attempt is included but its standalone fallback is
+outside the measurement.
+
+`winmac_metal: tex_heap window` reports sums for 4,096 attempts on one
+thread. `call` is the thread's cumulative count. Divide `probes` by 4,096
+for the mean number of existing heaps checked. Partial windows are dropped.
+`tex_heap slow` reports a single attempt taking at least 1 ms. It also
+contributes to its window, so do not add these records to the window totals.
+
+`total_ns` runs from the layout lookup through release of the heap lock.
+`layout_ns` includes cache hits, `lock_ns` measures lock acquisition and
+`texture_ns` sums texture creation attempts. `prune_ns` includes budget
+checks, `heap_ns` includes heap descriptor setup and creation, and
+`resident_ns` covers residency registration and insertion into the pool.
+`search_ns` is the remainder, including pool traversal, bookkeeping and
+unlocking. These values include scheduling delays. Logging happens after
+unlocking and can affect subsequent allocations.
+
+```sh
+bash tools/macos/tests/heap-trace.sh
+MTL_DEBUG_LAYER=1 bash tools/macos/tests/heap-search.sh --trace 3
+bash tools/macos/tests/heap-search.sh --trace 300 >target/batches.txt 2>target/heap.log
+```
+
+`--trace` keeps the search hint and layout cache enabled in both groups.
+The first stdout column selects tracing. Each `verified trace=` line ends
+one process in the combined stderr log. Group records by process and thread.
 
 ---
 
