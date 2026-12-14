@@ -77,6 +77,19 @@ end = "2026-12-14T12:00:10Z" + summary.format(102,50)
 old = pace["parse"]([before, middle, end])
 assert pace["analyze"](old,100,102)["detail"] is None
 assert "submission" not in pace["analyze"](old,100,102)
+timeline = pace["parse"]([before, end,
+    "pace32 tick frame=100 ns=1000000000 ok=1",
+    "pace32 tick frame=102 ns=2000000000 ok=1",
+    "winmac_metal: cb 1 1000.00 1000.10 1000.20 1000.30 1000.50 1000.60",
+    "winmac_metal: cb 2 2000.00 2000.10 2000.20 2000.30 2000.50 2000.60",
+    "winmac_metal: cb 3 1200.00 0.00 0.00 0.00 0.00 1200.10"])
+buffers = pace["analyze"](timeline,100,102)["command_buffers"]
+assert buffers["invalid"]==1 and buffers["total_us"]["samples"]==1
+assert [buffers[key]["median"] for key in ("to_gpu_us","gpu_us","callback_us","total_us")]==[300,200,100,600]
+assert pace["buffer_record"]("winmac_metal: cb 42 12.30") is None
+assert buffers["kernel_us"]["median"] == 100
+assert "command_buffers" not in pace["analyze"](old,100,102)
+assert pace["buffer_metrics"]([(4,10,0,0,20,30,40)])["kernel_us"] is None
 flow = pace["parse"]([before, middle, end,
     " INFO texture sweep frame=100 candidates=250 fixed=true over=0 sweep_us=1000",
     " INFO texture sweep frame=101 candidates=0 fixed=false over=0 sweep_us=112",

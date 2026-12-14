@@ -352,3 +352,36 @@ Out-of-order batches count toward `invalid` and are excluded from timing
 distributions. Older `flow936` records are accepted, including their
 detached-merge flag. The new records describe the standard locked merge.
 Do not add overlapping intervals or independently computed percentiles.
+
+### Metal command buffer timing
+
+Set `WINMAC_PACE_32=1`, `WINMAC_METAL_HITCH_MS=1` and
+`WINMAC_METAL_COMMIT_LOG=1` for a diagnostic launch. Save stderr and the
+timestamped frame summaries together. Detailed logging adds overhead.
+Unset these variables afterwards.
+
+`python3 tools/macos/frame-pace.py session.log` adds `command_buffers`
+when the log contains command buffer records and both span endpoints
+have pacing ticks. The submission timestamp selects the span, excluding
+the first tick and including the last. Times are in microseconds. The
+bridge logs timestamps in 0.01 ms steps, so short stages can round to zero.
+
+- `to_gpu_us` runs from the bridge's pre-commit timestamp to GPU start.
+- `gpu_us` covers GPU execution. `callback_us` runs from GPU end to the
+  completion handler. `total_us` spans all three stages.
+- `kernel_us` reports the separate Metal kernel timestamp interval when
+  available. It may overlap the other stages.
+- `invalid` counts records with missing or reversed GPU times. The tool
+  excludes them from the distributions and ignores truncated lines.
+
+To check a local bridge without launching a game, run from the repository root:
+
+```sh
+sh tools/macos/metal-bridge.sh target/metal tools/macos/gnullvm-cc.sh
+bash tools/macos/tests/bridge-latency.sh
+```
+
+The x86_64 harness verifies synthetic compute results with one and three
+submissions allowed in flight. `cpu_submit_us` times the entire bridge
+call and overlaps the submission timeline. These limits describe queue
+depth, and the test does not measure display latency.

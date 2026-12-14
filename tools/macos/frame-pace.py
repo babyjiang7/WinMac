@@ -30,15 +30,42 @@ def distribution(values):
                 p99=ordered[last*99//100], maximum=ordered[-1])
 
 
+def buffer_record(line):
+    match = re.search(r"winmac_metal: cb (\d+)((?: \d+\.\d+){6})(?:\s|$)", line)
+    if not match:
+        return None
+    return (int(match[1]), *(round(float(field)*1000) for field in match[2].split()))
+
+
+def buffer_metrics(records):
+    stages = {name: [] for name in ("to_gpu_us", "gpu_us", "callback_us", "total_us", "kernel_us")}
+    invalid = 0
+    for _, submit, kernel_start, kernel_end, gpu_start, gpu_end, callback in records:
+        if not 0 < submit <= gpu_start <= gpu_end <= callback:
+            invalid += 1
+            continue
+        stages["to_gpu_us"].append(gpu_start-submit)
+        stages["gpu_us"].append(gpu_end-gpu_start)
+        stages["callback_us"].append(callback-gpu_end)
+        stages["total_us"].append(callback-submit)
+        if 0 < kernel_start <= kernel_end:
+            stages["kernel_us"].append(kernel_end-kernel_start)
+    return dict(invalid=invalid, **{name: distribution(values) for name, values in stages.items()})
+
+
 def parse(lines):
     summaries, cold, displays = [], [], []
-    submissions, sweeps = [], []
+    submissions, sweeps, buffers = [], [], []
     ticks, hitches = {}, {}
     transfer = None
     verified = translated = 0
     for line in lines:
         line = re.sub(r"\x1b\[[0-9;]*m", "", line)
-        if "texture sweep" in line and "sweep_us=" in line:
+        if "winmac_metal: cb " in line:
+            record = buffer_record(line)
+            if record:
+                buffers.append(record)
+        elif "texture sweep" in line and "sweep_us=" in line:
             sweeps.append(numbers(line))
         elif "metal queue timing" in line:
             row = numbers(line)
@@ -84,7 +111,7 @@ def parse(lines):
             target[row["frame"]] = row
     if len(summaries) < 2:
         raise ValueError("Need two or more complete frame summaries")
-    return summaries, cold, displays, ticks, hitches, verified, translated, submissions, sweeps
+    return summaries, cold, displays, ticks, hitches, verified, translated, submissions, sweeps, buffers
 
 
 def queue_metrics(submissions, start, end):
@@ -140,7 +167,7 @@ def detail(start, end, ticks, hitches, displays):
 
 
 def analyze(data, start, end):
-    summaries, cold, displays, ticks, hitches, _, _, submissions, sweeps = data
+    summaries, cold, displays, ticks, hitches, _, _, submissions, sweeps, buffers = data
     selected = [row for row in summaries if start <= row["frame"] <= end]
     if len(selected) < 2 or selected[0]["frame"] != start or selected[-1]["frame"] != end:
         raise ValueError("Span endpoints must be increasing summary frame numbers")
@@ -160,6 +187,10 @@ def analyze(data, start, end):
         union += max(0, (finish-max(cursor, begin)).total_seconds())
         cursor = max(cursor, finish)
     extras = {"submission": queue_metrics(submissions, start, end)} if submissions else {}
+    if buffers and start in ticks and end in ticks:
+        extras["command_buffers"] = buffer_metrics(
+            row for row in buffers if ticks[start]["ns"] < row[1]*1000 <= ticks[end]["ns"]
+        )
     if sweeps:
         events = [row for row in sweeps if start < row["frame"] <= end]
         extras["texture_sweep"] = dict(sweep_us=distribution(row["sweep_us"] for row in events),
@@ -177,7 +208,7 @@ def analyze(data, start, end):
 
 
 def report(data, spans):
-    summaries, cold, _, ticks, hitches, verified, translated, _, _ = data
+    summaries, cold, _, ticks, hitches, verified, translated, _, _, _ = data
     if not spans:
         spans = [(summaries[0]["frame"], summaries[-1]["frame"])]
     return dict(summary_count=len(summaries), verified_frames=verified, ticks=len(ticks),
