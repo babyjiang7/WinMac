@@ -291,3 +291,15 @@ A value the option does not take is reported in the log and ignored. Keys from o
 | A pad is not seen | [macos.md](macos.md), game controllers |
 
 More switches, and the problems they solve: [macos.md](macos.md).
+
+## Experimental density shadow blur
+
+Set `WINMAC_SHADOW_26=1` before launch to try paired sampling for two
+256×256 density shadow blur passes. Unset it and restart to restore the
+default DXIL path. This leaves shadow masks and resolution unchanged.
+
+Look for `shadow26:` in the log. `pipeline=1` confirms compilation.
+`horizontal` and `vertical` count native dispatches. `params`, `extent`
+and `filter` count GPU fallbacks to DXIL. Counts print at powers of two.
+Dispatches rejected on the CPU run normally without incrementing a counter.
+Fallback adds work, and small blur radii may be slower even on the native path.

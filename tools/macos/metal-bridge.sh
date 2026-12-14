@@ -22,6 +22,7 @@ so="$out/x86_64-unix/winmac_metal.so"
 dll="$out/x86_64-windows/winmac_metal.dll"
 
 /usr/bin/clang -arch x86_64 -mmacosx-version-min=15.0 -O2 -g -fobjc-arc -fvisibility=hidden \
+    -iquote "$(dirname "$0")/../metal/bridge" \
     -Wall -Wno-unused-function -dynamiclib -install_name @rpath/winmac_metal.so -o "$so" \
     -x objective-c - -framework Metal -framework MetalFX -framework QuartzCore -framework Foundation -framework AppKit <<'OBJC'
 // The unix side of WinMac's Metal backend. Wine calls these entries from
@@ -2837,11 +2838,13 @@ static NTSTATUS resident(void *p)
 static void prune_empty_tex_heaps(void);
 static void keep_heaps(NSUInteger out[3]);
 struct release_args { u64 handle; };
+#include "shadow-blur.h"
 static void conc_drop(u64 handle);
 static NTSTATUS release_handle(void *p)
 {
     struct release_args *a = p;
     conc_drop(a->handle);
+    shadowRelease(a->handle);
     @autoreleasepool {
         id object = (__bridge_transfer id)(void *)(uintptr_t)a->handle;
         // Heap-backed resources stay resident via their owning MTLHeap and are
@@ -3438,9 +3441,13 @@ static NTSTATUS make_pipeline(void *p)
         }
         a->handle = hand_out(pipeline);
         const char *conc_list = getenv("WINMAC_METAL_CONCURRENT_PIPES");
-        if (conc_list || getenv("WINMAC_METAL_GPU_TIMES")) {
+        const char *shadow = a->len == 3860 && a->threads_x == 8 && a->threads_y == 8 &&
+                             a->threads_z == 1 ? getenv("WINMAC_SHADOW_26") : NULL;
+        BOOL blur = shadow && !strcmp(shadow, "1");
+        if (blur || conc_list || getenv("WINMAC_METAL_GPU_TIMES")) {
             u64 h = 1469598103934665603ull;
             for (u64 i = 0; i < a->len; i++) h = (h ^ ((const unsigned char *)(uintptr_t)a->dxil)[i]) * 1099511628211ull;
+            if (blur) shadowPrepare(device, a->handle, h);
             if (getenv("WINMAC_METAL_GPU_TIMES"))
                 fprintf(stderr, "winmac_metal: compute pipeline %#llx dxil %llu bytes fnv %016llx\n", a->handle, a->len, h);
             char hex[17];
@@ -6037,10 +6044,16 @@ static NTSTATUS submit(void *p)
                 if (o[2] && cur_ch1 != o[2]) { [compute setBuffer:OBJ(o[2]) offset:0 atIndex:1]; cur_ch1 = o[2]; }
                 bind_compute_args(compute, (const void *)(uintptr_t)o[3], o[4], tlab, tlab_ptr,
                                   tlab_cap, &tlab_used, &cur_ctlab, reuse_args ? &compute_args : NULL);
-                [compute dispatchThreadgroups:MTLSizeMake(o[5], o[6], o[7])
-                        threadsPerThreadgroup:MTLSizeMake(o[8], o[9], o[10])];
                 compute_dirty = 1;
                 compute_wrote_since_enc = 1;
+                if (o[0] && o[1] && o[8] == 8 && o[9] == 8 && o[5] == 32 && o[6] == 32) {
+                    BOOL vertical = o[0] == atomic_load(&shadowHandles[1]);
+                    if ((vertical || o[0] == atomic_load(&shadowHandles[0])) &&
+                        shadowEligible(o, OBJ(o[1])) &&
+                        shadowEncode(commands, compute, OBJ(o[0]), OBJ(o[1]), vertical)) break;
+                }
+                [compute dispatchThreadgroups:MTLSizeMake(o[5], o[6], o[7])
+                        threadsPerThreadgroup:MTLSizeMake(o[8], o[9], o[10])];
                 break;
             case K_BARRIER:
                 // Inside a compute encoder or a render pass, a memory barrier;
