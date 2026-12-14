@@ -22,6 +22,7 @@ so="$out/x86_64-unix/winmac_metal.so"
 dll="$out/x86_64-windows/winmac_metal.dll"
 
 /usr/bin/clang -arch x86_64 -mmacosx-version-min=15.0 -O2 -g -fobjc-arc -fvisibility=hidden \
+    -iquote "$(dirname "$0")/../metal/bridge" \
     -Wall -Wno-unused-function -dynamiclib -install_name @rpath/winmac_metal.so -o "$so" \
     -x objective-c - -framework Metal -framework MetalFX -framework QuartzCore -framework Foundation -framework AppKit <<'OBJC'
 // The unix side of WinMac's Metal backend. Wine calls these entries from
@@ -3383,6 +3384,8 @@ static void conc_drop(u64 handle)
     os_unfair_lock_unlock(&conc_lock);
 }
 
+#include "hair-exchange.h"
+
 static NTSTATUS make_pipeline(void *p)
 {
     struct pipeline_args *a = p;
@@ -3406,7 +3409,15 @@ static NTSTATUS make_pipeline(void *p)
         t = now_ns();
         NSError *error = nil;
         id<MTLComputePipelineState> pipeline = nil;
-        if (use_binary_archive()) {
+        if (@available(macOS 26.0, *)) {
+            if (a->len == 281460 && a->threads_x == 8 && a->threads_y == 8 && a->threads_z == 1) {
+                MTLComputePipelineDescriptor *fixed = [MTLComputePipelineDescriptor new];
+                fixed.requiredThreadsPerThreadgroup = MTLSizeMake(8, 8, 1);
+                fixed.maxTotalThreadsPerThreadgroup = 64;
+                pipeline = exchangePipeline((const void *)(uintptr_t)a->dxil, fixed);
+            }
+        }
+        if (!pipeline && use_binary_archive()) {
             MTLComputePipelineDescriptor *cd = [MTLComputePipelineDescriptor new];
             cd.computeFunction = function;
                         pthread_rwlock_rdlock(&archive_lock);
@@ -3427,7 +3438,7 @@ static NTSTATUS make_pipeline(void *p)
                     else atomic_fetch_add(&archive_failed, 1);
                 }
             }
-        } else {
+        } else if (!pipeline) {
             pipeline = [device newComputePipelineStateWithFunction:function error:&error];
             RETRY_COMPILE("compute", pipeline = [device newComputePipelineStateWithFunction:function error:&error]);
         }

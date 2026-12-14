@@ -291,3 +291,34 @@ A value the option does not take is reported in the log and ignored. Keys from o
 | A pad is not seen | [macos.md](macos.md), game controllers |
 
 More switches, and the problems they solve: [macos.md](macos.md).
+
+## Experimental HairOnly SIMD exchange
+
+On macOS 26 or later, one 8×8 shadow mask shader can reuse each lane's
+own classification and index values. All 64 lanes address the same tile
+when their pixel coordinates are divided by 16, and the same group when
+divided by 8. This lets the entry code avoid exchanges between two 32-lane
+SIMD groups. The generator preserves value numbering for later instructions.
+Its bit offsets apply to exactly one shader revision.
+
+Use your own HairOnly VSH2 cache entry. Keep both input and generated DXIL
+outside this checkout. Set `cache` to the absolute input path and run from
+the repository root in Bash. The test needs the local Metal IR Converter.
+Set `WINMAC_MSC_LIB` if it is outside the default Wine build.
+
+```bash
+set -e
+test "$(shasum -a 256 < "$cache" | cut -d' ' -f1)" = e073d4e55f0ea3d7a8878c3fabcad3ca1f5f5a3ab4b5b92d38c2a242213100ce
+work=$(mktemp -d /tmp/winmac-exchange.XXXXXX)
+cargo run --locked -p winmac-shader --example hair_exchange -- uniform < "$cache" > "$work/hair.dxil"
+sh tools/macos/metal-bridge.sh target/exchange tools/macos/gnullvm-cc.sh
+bash tools/macos/tests/exchange-bridge.sh "$cache" "$work/hair.dxil"
+export WINMAC_EXCHANGE_DXIL="$work/hair.dxil"
+export WINMAC_EXCHANGE_28=1
+```
+
+Use the rebuilt bridge for the launch. `exchange28: uniform HairOnly active=1`
+indicates successful selection. The bridge checks both SHA-256 digests, the
+threadgroup size and SIMD width. Missing or rejected variants leave the
+original pipeline in use. Unset both variables and restart to disable.
+The temporary file must remain available while the feature is enabled.
