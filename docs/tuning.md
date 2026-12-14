@@ -414,3 +414,35 @@ buffers, not frames on screen. Collection adds callback and sorting work.
 After building the bridge as above, run
 `bash tools/macos/tests/bridge-latency.sh --windows` to check one, two
 and three submissions in flight, partial windows and disabled collection.
+
+### Slow residency flushes
+
+Set `WINMAC_METAL_RESIDENCY_TRACE=1` before starting the rebuilt bridge.
+This records a `residency41 slow` line on stderr when a residency flush
+takes at least 1 ms. Unset the variable and restart to disable it.
+The switch works independently of command buffer and frame pacing logs.
+
+Run `python3 tools/macos/frame-pace.py session.log`. A log with just slow
+flushes is sufficient. The `residency41_slow_entire_log` section groups
+events by phase across the whole file, even when using `--span`.
+
+| Phase | Call site |
+|---|---|
+| 0 | Presentation and pre-MetalFX flushes |
+| 2 | Submission |
+| 3 | Background residency worker |
+
+`lock_us` measures the wait for the residency lock. `drain_us` covers
+collecting and applying pending changes. `commit_us` covers the set commit
+and its timing setup. `request_us` covers the subsequent residency request
+when required. `adds` and `removes` count queued allocations only.
+The separate immediate residency entry is excluded.
+
+Each phase reports the slow event count, the event with the largest
+`total_us` and distributions for the recorded events. Stage times are
+truncated to whole microseconds, so their sum can be up to 3 µs below
+the total. The percentiles describe only slow flushes. They cannot tell
+how often a flush is slow or whether it delayed a displayed frame.
+
+Run `sh tools/macos/tests/residency-trace.sh` for the threshold and
+accounting checks with a real Metal residency set and a controlled clock.

@@ -69,7 +69,22 @@ def sustain_metrics(windows):
                           key=lambda row: row["total_p99_us"], default=None))
 
 
-def parse(lines, sustain=None):
+def residency_metrics(events):
+    result = {}
+    for phase in sorted({event["phase"] for event in events}):
+        rows = [event for event in events if event["phase"] == phase]
+        for row in rows:
+            parts = sum(row[key] for key in ("lock_us", "drain_us", "commit_us", "request_us"))
+            if row["total_us"] < 1000 or not 0 <= row["total_us"]-parts <= 3:
+                raise ValueError("Invalid residency41 timing")
+        result[phase] = dict(slow=len(rows), worst=max(rows, key=lambda row: row["total_us"]),
+                             metrics={key: distribution(row[key] for row in rows)
+                                      for key in ("adds", "removes", "lock_us", "drain_us",
+                                                  "commit_us", "request_us", "total_us")})
+    return result
+
+
+def parse(lines, sustain=None, residency=None):
     summaries, cold, displays = [], [], []
     submissions, sweeps, buffers = [], [], []
     ticks, hitches = {}, {}
@@ -77,7 +92,9 @@ def parse(lines, sustain=None):
     verified = translated = 0
     for line in lines:
         line = re.sub(r"\x1b\[[0-9;]*m", "", line)
-        if "sustain40 window " in line and sustain is not None:
+        if "residency41 slow " in line and residency is not None:
+            residency.append(numbers(line.split("residency41 slow ", 1)[1]))
+        elif "sustain40 window " in line and sustain is not None:
             sustain.append(numbers(line.split("sustain40 window ", 1)[1]))
         elif "winmac_metal: cb " in line:
             record = buffer_record(line)
@@ -127,7 +144,7 @@ def parse(lines, sustain=None):
             if row["frame"] in target:
                 raise ValueError("Duplicate frame in telemetry")
             target[row["frame"]] = row
-    if len(summaries) < 2 and not sustain:
+    if len(summaries) < 2 and not sustain and not residency:
         raise ValueError("Need two or more complete frame summaries")
     return summaries, cold, displays, ticks, hitches, verified, translated, submissions, sweeps, buffers
 
@@ -243,18 +260,20 @@ if __name__ == "__main__":
     parser.add_argument("--span", action="append", default=[])
     args = parser.parse_args()
     try:
-        sustain = []
+        sustain, residency = [], []
         with args.log.open(errors="replace") as logfile:
-            data = parse(logfile, sustain)
+            data = parse(logfile, sustain, residency)
         spans = [tuple(map(int, item.split(":"))) for item in args.span]
         if spans and len(data[0]) < 2:
             raise ValueError("Frame spans require at least two frame summaries")
-        if sustain and len(data[0]) < 2:
+        if (sustain or residency) and len(data[0]) < 2:
             result = {}
         else:
             result = report(data, spans)
         if sustain:
             result["sustain40_entire_log"] = sustain_metrics(sustain)
+        if residency:
+            result["residency41_slow_entire_log"] = residency_metrics(residency)
         print(json.dumps(result, indent=2))
     except (OSError, KeyError, ValueError) as error:
         parser.error(str(error))
