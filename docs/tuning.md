@@ -446,3 +446,38 @@ how often a flush is slow or whether it delayed a displayed frame.
 
 Run `sh tools/macos/tests/residency-trace.sh` for the threshold and
 accounting checks with a real Metal residency set and a controlled clock.
+
+### Texture replacement and residency stress test
+
+On a Mac with Metal residency set support, run the standalone x86_64
+test from the checkout root. It compiles the bridge source and uses
+synthetic data. No game session or Wine installation is required.
+
+```sh
+out=$(mktemp -d)
+bash tools/macos/tests/texture-pressure.sh 100 > "$out/pressure.json"
+MTL_DEBUG_LAYER=1 WINMAC_METAL_RESIDENCY_TRACE=1 \
+    bash tools/macos/tests/texture-pressure.sh 12 > "$out/check.json" 2> "$out/trace.log"
+python3 tools/macos/frame-pace.py "$out/trace.log"
+```
+
+The optional round count defaults to 10. Each mode starts with two
+untimed rounds. The pool holds 8,192 private 128×128 R32Uint textures
+(512 MiB of texture data). Allow additional memory for buffers and driver
+allocations. Each round replaces 0, 1, 4, 16, 64, 127, 128, 129 and 257
+textures in turn. The test checks membership, uploads and reads back each
+replacement plus one retained texture, then verifies the final set is empty.
+
+`sync` runs first, followed by `background` in a separate process with
+the asynchronous worker enabled. Both use queued changes and a detached
+residency set. `replace_us` includes allocation and queueing. `flush_us`
+measures the foreground flush, which can overlap background activity.
+`submit_us` measures the command buffer commit call. `end_to_end_us`
+includes data preparation and waiting for completion, before comparison.
+`allocated_mib` samples device allocation after completion.
+
+The test waits before replacing textures again. It does not exercise the
+Rust eviction policy or concurrent use across frames. The fixed run order
+and extra diagnostics can affect timings. Keep validation runs separate
+from timing runs. The trace analyzer needs at least one slow event when
+there are no frame summaries.
