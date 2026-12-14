@@ -571,6 +571,38 @@ static void flush_residency(unsigned phase)
     }
 }
 
+static _Atomic u64 residency_revision;
+static int early_residency(void)
+{
+    static dispatch_once_t once;
+    static int enabled;
+    dispatch_once(&once, ^{
+        const char *value = getenv("WINMAC_METAL_RESIDENCY_EARLY");
+        const char *async = getenv("WINMAC_METAL_ASYNC_RESIDENCY");
+        enabled = value && !strcmp(value, "1") && async && strcmp(async, "0") && res_queue_on() && detach_on();
+    });
+    return enabled;
+}
+
+static void collect_residency_changes(void)
+{
+    if (!early_residency()) {
+        usleep(2000);
+        return;
+    }
+    u64 deadline = now_ns() + 2000000;
+    u64 revision = atomic_load_explicit(&residency_revision, memory_order_relaxed);
+    for (;;) {
+        u64 now = now_ns();
+        if (now >= deadline) break;
+        u64 remaining = (deadline - now + 999) / 1000;
+        usleep(remaining < 250 ? (unsigned)remaining : 250);
+        u64 next = atomic_load_explicit(&residency_revision, memory_order_relaxed);
+        if (next == revision) break;
+        revision = next;
+    }
+}
+
 // Takes `allocation` out of the residency set (or out of the pending adds).
 static void unresident(id<MTLAllocation> allocation)
 {
@@ -582,6 +614,7 @@ static void unresident(id<MTLAllocation> allocation)
             if (!pend_remove) pend_remove = [NSMutableArray new];
             [pend_remove addObject:allocation];
         }
+        if (early_residency()) atomic_fetch_add_explicit(&residency_revision, 1, memory_order_relaxed);
         os_unfair_lock_unlock(&pend_lock);
         return;
     }
@@ -598,7 +631,7 @@ static void *res_worker(void *arg)
     pthread_setname_np("winmac-residency");
     for (;;) {
         dispatch_semaphore_wait(res_sem, DISPATCH_TIME_FOREVER);
-        usleep(2000);
+        collect_residency_changes();
         atomic_store(&res_pending, 0);
         @autoreleasepool {
             flush_residency(3);
@@ -631,6 +664,7 @@ static void make_resident(id<MTLAllocation> allocation)
         u64 t1 = t0 ? now_ns() : 0;
         if (!pend_add) pend_add = [NSMutableSet new];
         [pend_add addObject:allocation];
+        if (early_residency()) atomic_fetch_add_explicit(&residency_revision, 1, memory_order_relaxed);
         os_unfair_lock_unlock(&pend_lock);
         if (t0) {
             atomic_fetch_add(&rs_ns[0], t1 - t0); atomic_fetch_add(&rs_n[0], 1);

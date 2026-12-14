@@ -481,3 +481,29 @@ Rust eviction policy or concurrent use across frames. The fixed run order
 and extra diagnostics can affect timings. Keep validation runs separate
 from timing runs. The trace analyzer needs at least one slow event when
 there are no frame summaries.
+
+### Early background residency commits
+
+`WINMAC_METAL_RESIDENCY_EARLY=1` lets the background worker finish collecting
+changes after a quiet interval. It requires `WINMAC_METAL_ASYNC_RESIDENCY=1`,
+`WINMAC_METAL_RESIDENCY_QUEUE=1` and `WINMAC_METAL_RESIDENCY_DETACH=1`.
+By default the worker sleeps for 2 ms. With early collection it samples a
+counter of queued additions and removals roughly every 250 µs and stops
+when the counter is unchanged or the 2 ms collection budget expires. The
+scheduler can delay wakeups. The counter only guides timing. The foreground
+path still drains pending changes under the same locks before first use.
+An early commit can reduce foreground waiting or split a burst into more
+commits. Unset the switch or set it to `0` to restore the fixed wait.
+
+```sh
+bash tools/macos/tests/texture-pressure.sh --early 120
+MTL_DEBUG_LAYER=1 bash tools/macos/tests/texture-pressure.sh --early 3
+```
+
+`--early` runs four background processes in sequence (fixed, early, early,
+fixed). Each prepares upload data before flushing and requests an extra
+0, 1 or 3 ms of preparation time on successive measured rounds. Use a
+multiple of three rounds for equal coverage. `end_to_end_us` includes that
+delay. Each mode pools its two processes by replacement count and reports
+all nonzero counts together under `replacements`. Compare the two modes
+within this test, since the default test prepares uploads after flushing.
