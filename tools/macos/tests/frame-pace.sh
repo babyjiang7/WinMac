@@ -76,7 +76,7 @@ middle = "2026-12-14T12:00:05Z" + summary.format(101,40)
 end = "2026-12-14T12:00:10Z" + summary.format(102,50)
 old = pace["parse"]([before, middle, end])
 assert pace["analyze"](old,100,102)["detail"] is None
-lines.extend([before, middle, end, "metal hitch: frame=101 ms=50 submit_ms=12 pso_us=1100",
+lines.extend([before, middle, end, "metal hitch: frame=101 ms=50 submit_ms=12 pso_us=1100 pso_max_us=800 pso_waits=2",
               "2026-12-14T12:00:08Z shader translated hash=12ab cached=false ms=5000",
               "2026-12-14T12:00:11Z shader translated hash=cd34 cached=false ms=5000"])
 data = pace["parse"](lines)
@@ -88,6 +88,8 @@ assert detail["missing_real_callbacks"]==0 and detail["orphan_real_callbacks"]==
 metrics = detail["metrics"]
 assert abs(metrics["display_ms"]["median"]-25)<0.001
 assert metrics["pso_us"]["maximum"]==1100 and metrics["interval_ms"]["samples"]==1
+assert metrics["pso_max_us"]["maximum"]==800 and metrics["pso_waits"]["maximum"]==2
+assert metrics["pso_waits"]["samples"]==1
 assert metrics["free_us"]["maximum"]==500 and metrics["free_us"]["median"]==250
 assert metrics["real_us"]["maximum"]==5000 and metrics["peak"]["maximum"]>=1
 assert data[3][102]["cb_n"]==data[3][102]["rc_n"]==0

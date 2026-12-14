@@ -324,3 +324,18 @@ and handle releases. Concurrent operations can overlap and counters may
 straddle a tick boundary. `pending` and `peak` track outstanding timed
 command buffers. Shader translation overlap is elapsed wall time, not a
 measurement of time blocked on compilation.
+
+### Pipeline waits during long frames
+
+Set `WINMAC_METAL_HITCH_MS=50` to log Metal frame intervals of at least
+50 ms. Each `metal hitch` line includes `pso_waits` (completed wait calls),
+`pso_us` (their total duration in microseconds) and `pso_max_us` (the
+longest single wait). Both ordinary and screen-pass waits count, including
+timeouts. Calls that have no budget left and return before waiting are
+excluded. The counters reset at every presentation, including short frames.
+
+Enable `WINMAC_PACE_32=1` as well to see distributions in the analyzer's
+`detail.metrics`. These distributions cover only frames with a hitch
+record and a matching tick. Missing fields in older logs are omitted from
+sample counts. A wait spanning presentations counts when it finishes.
+Threads can wait concurrently, so total wait time can exceed frame time.
